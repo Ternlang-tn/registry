@@ -1,0 +1,266 @@
+# Package rules, the h1 content hash, capabilities, and the deterministic tar format.
+# These definitions are shared with `tern get` / `tern audit`: change them only together.
+import crypto
+
+const MAX_PACKAGE_BYTES = 20 * 1024 * 1024
+const MAX_FILES = 5000
+const MAX_PATH = 255
+
+struct File:
+    path: str                   # relative, "/"-separated, no leading "./"
+    data: str
+
+# Standard-library modules, first-party packages, and the old names still accepted.
+fn std_modules() [str]:
+    return ["crypto", "fmt", "fs", "html", "http", "json", "log", "math", "net", "os", "random",
+        "re", "task", "testing", "time", "tls"]
+
+fn first_party() [str]:
+    return ["auth", "grpc", "migrate", "openapi", "pg", "queue", "redis", "roost", "sentry",
+        "sqlgen", "sqlite", "web", "db"]
+
+fn is_builtin_module(name: str) bool:
+    return name in std_modules() or name in first_party()
+
+# ---------------------------------------------------------------- paths
+
+fn _bad_path_byte(c: int) bool:
+    if c < 32 or c > 126:
+        return true             # control bytes and non-ASCII (no normalization tricks)
+    return c == 92 or c == 58 or c == 42 or c == 63 or c == 34 or c == 60 or c == 62 or c == 124
+
+# Where a path in a tar header's name (100) and prefix (155) fields would split, or -1.
+fn tar_split(p: str) int:
+    if len(p) <= 100:
+        return 0
+    i = min(len(p) - 1, 155)
+    while i > 0:
+        if p.byte(i) == 47 and len(p) - i - 1 <= 100 and len(p) - i - 1 > 0:
+            return i
+        i -= 1
+    return -1
+
+# Why a package file path is refused ("" if it's fine).
+fn path_problem(p: str) str:
+    if len(p) == 0:
+        return "an empty path"
+    if p.starts_with("/"):
+        return f"an absolute path: {p}"
+    if len(p) > MAX_PATH or tar_split(p) < 0:
+        return "a path longer than 255 bytes"
+    for i in 0..len(p):
+        if _bad_path_byte(p.byte(i)):
+            return "a path with a control, non-ASCII, or reserved character (\\ : * ? \" < > |)"
+    for seg in p.split("/"):
+        if seg == "":
+            return "a path with an empty segment"
+        if seg == "." or seg == "..":
+            return f"a path with a `{seg}` segment"
+        if seg.lower() == ".git":
+            return "a nested .git directory"
+    return ""
+
+# The problem with a whole set of files ("" if none): each path, duplicates that differ only
+# in case (they'd collide on macOS and Windows), counts, and the total size.
+fn files_problem(paths: [str], sizes: [int]) str:
+    if len(paths) > MAX_FILES:
+        return f"more than {MAX_FILES} files"
+    seen: {str: bool} = {}
+    total = 0
+    top_tn = false
+    for i, p in paths:
+        why = path_problem(p)
+        if why != "":
+            return why
+        k = p.lower()
+        if k in seen:
+            return f"two paths that differ only in case: {p}"
+        seen[k] = true
+        total += sizes[i]
+        if total > MAX_PACKAGE_BYTES:
+            return "more than 20 MB of files"
+        if p.ends_with(".tn") and not p.contains("/"):
+            top_tn = true
+    if not top_tn:
+        return "no .tn file at the top level"
+    return ""
+
+# ---------------------------------------------------------------- the h1 hash
+
+fn sort_files(files: [File]) [File]:
+    return files.sort_by(fn(f) f.path)
+
+# "h1:" + hex(sha256(summary)), summary = hex(sha256(bytes)) + "  " + path + "\n" per file,
+# files in byte order of their paths.
+fn h1(files: [File]) str:
+    summary = ""
+    for f in sort_files(files):
+        summary += crypto.hex(crypto.sha256(f.data)) + "  " + f.path + "\n"
+    return "h1:" + crypto.hex(crypto.sha256(summary))
+
+# ---------------------------------------------------------------- capabilities
+
+fn _ident(s: str) str:
+    n = 0
+    while n < len(s):
+        c = s.byte(n)
+        if not ((c >= 97 and c <= 122) or (c >= 65 and c <= 90) or (c >= 48 and c <= 57) or c == 95):
+            break
+        n += 1
+    return s[..n]
+
+fn _after_keyword(line: str, kw: str) str:
+    if not line.starts_with(kw) or len(line) == len(kw):
+        return ""
+    c = line.byte(len(kw))
+    if c != 32 and c != 9:
+        return ""
+    return _ident(line[len(kw)..].trim())
+
+fn is_test_file(path: str) bool:
+    return path.ends_with("_test.tn")
+
+# The modules imported by one file, and whether it has an extern block (lines that
+# start with `import X`, `from X import`, `extern`).
+fn _scan(text: str, imports: mut [str]) bool:
+    has_extern = false
+    for raw in text.split("\n"):
+        line = raw.strip_suffix("\r")
+        m = _after_keyword(line, "import")
+        if m == "":
+            m = _after_keyword(line, "from")
+        if m != "":
+            imports.push(m)
+        elif line.starts_with("extern"):
+            rest = line[len("extern")..]
+            if rest == "" or rest.starts_with(" ") or rest.starts_with("\t") or rest.starts_with(":") or rest.starts_with("\""):
+                has_extern = true
+    return has_extern
+
+# The capabilities of a package: from every non-test .tn file (at any depth), the sorted,
+# comma-joined set of net, fs, os, db, c, and dep:NAME.
+fn caps(files: [File]) str:
+    set: {str: bool} = {}
+    net = ["roost", "web", "http", "net", "tls", "grpc", "pg", "redis", "queue", "sentry"]
+    for f in files:
+        if not f.path.ends_with(".tn") or is_test_file(f.path):
+            continue
+        imports: [str] = []
+        if _scan(f.data, &imports):
+            set["c"] = true
+        for m in imports:
+            if m in net:
+                set["net"] = true
+            elif m == "fs":
+                set["fs"] = true
+            elif m == "os":
+                set["os"] = true
+            elif m == "sqlite" or m == "db":
+                set["db"] = true
+            elif not is_builtin_module(m):
+                set["dep:" + m] = true
+    return ",".join(set.keys().sorted())
+
+# The header comment at the top of a .tn file: its leading `#` lines, without the `#`.
+fn header_comment(text: str) str:
+    out = ""
+    for raw in text.split("\n"):
+        line = raw.strip_suffix("\r")
+        if not line.starts_with("#"):
+            break
+        body = line[1..]
+        if body.starts_with(" "):
+            body = body[1..]
+        out += body + "\n"
+    return out
+
+# ---------------------------------------------------------------- tar (ustar)
+
+fn _octal(n: int, width: int) str:
+    digits = ""
+    v = n
+    while v > 0:
+        digits = chr(48 + (v & 7)) + digits
+        v = v >> 3
+    while len(digits) < width:
+        digits = "0" + digits
+    return digits
+
+fn _field(s: str, width: int) str:
+    return s + "\x00" * (width - len(s))
+
+fn _header(path: str, size: int) str:
+    k = tar_split(path)
+    name = path
+    prefix = ""
+    if k > 0:
+        prefix = path[..k]
+        name = path[k + 1..]
+    h = _field(name, 100)
+    h += "0000644\x00" + "0000000\x00" + "0000000\x00"
+    h += _octal(size, 11) + "\x00" + _octal(0, 11) + "\x00"
+    h += "        "                                  # checksum, counted as spaces
+    h += "0" + _field("", 100) + "ustar\x00" + "00"
+    h += _field("", 32) + _field("", 32) + _field("", 8) + _field("", 8)
+    h += _field(prefix, 155) + _field("", 12)
+    sum = 0
+    for i in 0..len(h):
+        sum += h.byte(i)
+    return h[..148] + _octal(sum, 6) + "\x00 " + h[156..]
+
+# A tar of exactly these files: sorted, regular files only, mode 0644, owner 0, mtime 0.
+fn tar(files: [File]) str:
+    out = ""
+    for f in sort_files(files):
+        out += _header(f.path, len(f.data))
+        out += f.data
+        pad = (512 - len(f.data) % 512) % 512
+        out += "\x00" * pad
+    out += "\x00" * 1024
+    return out
+
+fn _cstr(s: str) str:
+    k = s.find("\x00")
+    return s[..k] if k >= 0 else s
+
+fn _from_octal(s: str) int:
+    n = 0
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c == 0 or c == 32:
+            break
+        if c < 48 or c > 55:
+            return -1
+        n = n * 8 + (c - 48)
+    return n
+
+# The files of a tar written by `tar` (regular-file entries only; Err for anything else).
+fn untar(t: str) Result[[File], str]:
+    out: [File] = []
+    at = 0
+    while at + 512 <= len(t):
+        h = t[at..at + 512]
+        if h == "\x00" * 512:
+            return Ok(out)
+        size = _from_octal(h[124..136])
+        flag = h[156]
+        if size < 0 or (flag != "0" and flag != "\x00"):
+            return Err("unsupported tar entry")
+        name = _cstr(h[..100])
+        prefix = _cstr(h[345..500])
+        path = prefix + "/" + name if prefix != "" else name
+        if path_problem(path) != "" or at + 512 + size > len(t):
+            return Err("bad tar entry")
+        out.push(File(path, t[at + 512..at + 512 + size]))
+        at += 512 + size + (512 - size % 512) % 512
+    return Err("truncated tar")
+
+fn tar_file(t: str, path: str) Option[str]:
+    match untar(t):
+        Ok(files):
+            for f in files:
+                if f.path == path:
+                    return Some(f.data)
+        Err(_):
+            pass
+    return None

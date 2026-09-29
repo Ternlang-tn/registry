@@ -1,0 +1,256 @@
+# The immutable cache. The first fetch of (url, version) is kept forever: DATA_DIR/mod/<sha256
+# of url>/<version>.tar and .info, and a line in the append-only DATA_DIR/sums.log (url version
+# commit hash time), which wins over everything else. Tag lists are refreshed from upstream,
+# and a tag that moved is recorded in DATA_DIR/conflicts.log.
+import crypto
+import fs
+import json
+import log
+import task
+import time
+
+struct Info:
+    version: str
+    commit: str
+    hash: str
+    caps: str
+    time: str
+
+struct State:
+    cfg: Config
+    running: task.Atomic                    # git processes running
+    claims: shared[{str: int}]              # "url version" being fetched -> since (ms)
+    fails: shared[{str: str}]               # "url version" -> "until_ms\tmessage"
+    lists: shared[{str: str}]               # url -> "fetched_ms\nv1\nv2..."
+    sums: task.SharedMap                    # "url version" -> "commit hash time"
+    conflicts: task.SharedMap               # "url version upstream_commit" -> "1"
+    log_lock: shared[int]                   # one append to sums.log / conflicts.log at a time
+
+const MAX_MEMO = 20000
+
+fn new_state(cfg: Config) Result[State, str]:
+    fs.mkdir(cfg.data_dir)
+    fs.mkdir(cfg.data_dir + "/mod")
+    if not fs.stat(cfg.data_dir + "/mod").is_dir:
+        return Err(f"can't create {cfg.data_dir}/mod: {fs.error()}")
+    st = State(cfg, task.atomic(0), task.shared({"": 0}), task.shared({"": ""}), task.shared({"": ""}),
+        task.shared_map(), task.shared_map(), task.shared(0))
+    for line in fs.read(cfg.data_dir + "/sums.log").split("\n"):
+        p = line.split(" ")
+        if len(p) == 5 and not st.sums.has(p[0] + " " + p[1]):
+            st.sums.put(p[0] + " " + p[1], p[2] + " " + p[3] + " " + p[4])
+    for line in fs.read(cfg.data_dir + "/conflicts.log").split("\n"):
+        p = line.split(" ")
+        if len(p) == 5:
+            st.conflicts.put(p[1] + " " + p[2] + " " + p[4], "1")
+    return Ok(st)
+
+fn now_ms() int:
+    return time.now_ms()
+
+fn mod_dir(st: State, url: str) str:
+    return st.cfg.data_dir + "/mod/" + crypto.hex(crypto.sha256(url))
+
+fn _write_atomic(path: str, data: str) bool:
+    tmp = path + ".tmp." + crypto.hex(crypto.random_bytes(8))
+    if not fs.write(tmp, data):
+        fs.remove(tmp)
+        return false
+    if not fs.rename(tmp, path):
+        fs.remove(tmp)
+        return false
+    return true
+
+fn cached_info(st: State, url: str, version: str) Option[Info]:
+    text = fs.read(mod_dir(st, url) + "/" + version + ".info")
+    if text == "":
+        return None
+    info = Info("", "", "", "", "")
+    if not json.decode(text, &info) or info.version != version:
+        return None
+    return Some(info)
+
+fn cached_tar(st: State, url: str, version: str) str:
+    return fs.read(mod_dir(st, url) + "/" + version + ".tar")
+
+# The semver versions cached for url.
+fn cached_versions(st: State, url: str) [str]:
+    out: [str] = []
+    for f in fs.list(mod_dir(st, url)):
+        if f.ends_with(".info"):
+            v = f[..len(f) - 5]
+            if parse_semver(v).ok:
+                out.push(v)
+    return out
+
+fn _append_locked(st: State, path: str, line: str) bool:
+    fn put(n: mut int) bool:
+        n += 1
+        return fs.append(path, line)
+    return st.log_lock.update(put)
+
+fn record_conflict(st: State, url: str, version: str, cached: str, upstream: str):
+    key = f"{url} {version} {upstream}"
+    if st.conflicts.has(key):
+        return
+    st.conflicts.put(key, "1")
+    stamp = time.rfc3339(float(time.now_ms() / 1000))
+    _append_locked(st, st.cfg.data_dir + "/conflicts.log", f"{stamp} {url} {version} {cached} {upstream}\n")
+    log.warn_with("upstream tag moved; serving the version first recorded", {"url": url, "version": version, "recorded": cached, "upstream": upstream})
+
+fn conflicts_text(st: State) str:
+    return fs.read(st.cfg.data_dir + "/conflicts.log")
+
+# ---------------------------------------------------------------- small memo tables
+
+fn _memo_get(m: shared[{str: str}], key: str) str:
+    return m.get().get(key, "")
+
+fn _memo_put(m: shared[{str: str}], key: str, value: str):
+    fn put(t: mut {str: str}) int:
+        if len(t) > MAX_MEMO:
+            t = {"": ""}
+        t[key] = value
+        return 0
+    m.update(put)
+
+fn _failed(st: State, key: str) str:
+    f = _memo_get(st.fails, key)
+    tab = f.find("\t")
+    if tab < 0 or f[..tab].to_int(0) < now_ms():
+        return ""
+    return f[tab + 1..]
+
+fn _remember_failure(st: State, key: str, msg: str):
+    if st.cfg.fail_ttl_s > 0:
+        _memo_put(st.fails, key, f"{now_ms() + st.cfg.fail_ttl_s * 1000}\t{msg}")
+
+# ---------------------------------------------------------------- one fetch per version
+
+fn _claim(st: State, key: str) bool:
+    stale = now_ms() - (st.cfg.upstream_timeout_s * 4 + 30) * 1000
+    t = now_ms()
+    fn grab(m: mut {str: int}) bool:
+        if key in m and m[key] > stale:
+            return false
+        m[key] = t
+        return true
+    return st.claims.update(grab)
+
+fn _release(st: State, key: str):
+    fn drop(m: mut {str: int}) int:
+        m.remove(key)
+        return 0
+    st.claims.update(drop)
+
+fn _claimed(st: State, key: str) bool:
+    return key in st.claims.get()
+
+fn _produce(st: State, url: str, version: str) Result[Info, str]:
+    got = fetch_package(st, url, version)?
+    hash = h1(got.files)
+    key = url + " " + version
+    stamp = time.rfc3339(float(time.now_ms() / 1000))
+    prior = st.sums.get_or(key, "")
+    if prior != "":
+        p = prior.split(" ")
+        if p[0] != got.commit or p[1] != hash:
+            record_conflict(st, url, version, p[0], got.commit)
+            return Err("upstream no longer matches the version first recorded; refusing to serve it")
+        stamp = p[2]
+    info = Info(version, got.commit, hash, caps(got.files), stamp)
+    dir = mod_dir(st, url)
+    fs.mkdir(dir)
+    if not fs.exists(dir + "/url"):
+        _write_atomic(dir + "/url", url + "\n")
+    if not _write_atomic(dir + "/" + version + ".tar", tar(got.files)):
+        return Err("storage error")
+    if prior == "":
+        if not _append_locked(st, st.cfg.data_dir + "/sums.log", f"{url} {version} {got.commit} {hash} {stamp}\n"):
+            return Err("storage error")
+        st.sums.put(key, f"{got.commit} {hash} {stamp}")
+    if not _write_atomic(dir + "/" + version + ".info", json.encode(info)):
+        return Err("storage error")
+    log.info_with("fetched", {"url": url, "version": version, "commit": got.commit, "hash": hash})
+    return Ok(info)
+
+# The info of (url, version), fetching it the first time. Concurrent requests for the same
+# uncached version share one fetch; the others wait for it.
+fn ensure(st: State, url: str, version: str) Result[Info, str]:
+    if cached_info(st, url, version) is Some(i):
+        return Ok(i)
+    key = url + " " + version
+    msg = _failed(st, key)
+    if msg != "":
+        return Err(msg)
+    if _claim(st, key):
+        if cached_info(st, url, version) is Some(i):
+            _release(st, key)
+            return Ok(i)
+        r = _produce(st, url, version)
+        if r is Err(e):
+            _remember_failure(st, key, e)
+        _release(st, key)
+        return r
+    deadline = now_ms() + (st.cfg.upstream_timeout_s * 4 + 30) * 1000
+    while now_ms() < deadline and _claimed(st, key):
+        task.sleep(50)
+    if cached_info(st, url, version) is Some(i):
+        return Ok(i)
+    msg = _failed(st, key)
+    if msg != "":
+        return Err(msg)
+    return Err("busy: the fetch didn't finish, try again")
+
+# The sums.log line for (url, version): "<v> <commit> h1:...", fetching it the first time.
+fn sum_line(st: State, url: str, version: str) Result[str, str]:
+    info = ensure(st, url, version)?
+    p = st.sums.get_or(url + " " + version, "").split(" ")
+    if len(p) != 3:
+        return Ok(f"{version} {info.commit} {info.hash}")
+    return Ok(f"{version} {p[0]} {p[1]}")
+
+# ---------------------------------------------------------------- versions
+
+# The repository's version tags plus every version already cached, sorted by semver. The
+# upstream list is reused for LIST_TTL_S; a tag that now points elsewhere is a conflict.
+fn versions(st: State, url: str) Result[[str], str]:
+    memo = _memo_get(st.lists, url)
+    if memo != "":
+        lines = memo.split("\n")
+        if now_ms() - lines[0].to_int(0) < st.cfg.list_ttl_s * 1000:
+            return Ok(lines[1..].filter(fn(x) x != ""))
+    fail_key = url + " @list"
+    failed = _failed(st, fail_key)
+    if failed == "":
+        match ls_remote(st, url):
+            Ok(tags):
+                all = cached_versions(st, url)
+                for tag, commit in tags:
+                    all.push(tag)
+                    prior = st.sums.get_or(url + " " + tag, "")
+                    if prior != "" and prior.split(" ")[0] != commit:
+                        record_conflict(st, url, tag, prior.split(" ")[0], commit)
+                sorted = sort_versions(all)
+                _memo_put(st.lists, url, f"{now_ms()}\n" + "\n".join(sorted))
+                return Ok(sorted)
+            Err(e):
+                _remember_failure(st, fail_key, e)
+                failed = e
+    cached = cached_versions(st, url)
+    if len(cached) > 0:
+        return Ok(sort_versions(cached))       # upstream is down or gone: what we have
+    return Err(failed)
+
+fn latest(st: State, url: str) Result[Info, str]:
+    v = newest_release(versions(st, url)?)
+    if v == "":
+        return Err("no release versions")
+    return ensure(st, url, v)
+
+# The newest release already cached (no upstream traffic), for listings.
+fn latest_cached(st: State, url: str) Option[Info]:
+    v = newest_release(cached_versions(st, url))
+    if v == "":
+        return None
+    return cached_info(st, url, v)

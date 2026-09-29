@@ -1,0 +1,41 @@
+# Configuration, from the environment.
+import os
+
+const DEFAULT_HOSTS = "github.com,gitlab.com,codeberg.org,bitbucket.org,git.sr.ht"
+
+struct Config:
+    port: int
+    data_dir: str               # the cache: mod/, sums.log, conflicts.log
+    index_dir: str              # holds packages/ and advisories/
+    upstream_timeout_s: int     # per git command
+    allow_file_urls: bool       # file:/// upstreams: tests only
+    allowed_hosts: [str]        # hosts served; ["*"]: any public DNS name
+    max_fetches: int            # concurrent git processes
+    max_repo_bytes: int         # a clone bigger than this is stopped and refused
+    list_ttl_s: int             # how long a tag list is reused
+    fail_ttl_s: int             # how long a failed fetch is remembered
+    rate_limit: int             # requests per second per client IP (0: none)
+    git: str                    # the git executable
+
+fn _int_env(name: str, default: int, lo: int, hi: int) int:
+    n = os.env(name, str(default)).trim().to_int(default)
+    return max(lo, min(hi, n))
+
+fn from_env() Config:
+    hosts: [str] = []
+    for h in os.env("ALLOWED_HOSTS", DEFAULT_HOSTS).split(","):
+        if h.trim() != "":
+            hosts.push(h.trim().lower())
+    return Config(
+        port=_int_env("PORT", 8080, 0, 65535),
+        data_dir=os.env("DATA_DIR", "data"),
+        index_dir=os.env("INDEX_DIR", "."),
+        upstream_timeout_s=_int_env("UPSTREAM_TIMEOUT_S", 60, 1, 3600),
+        allow_file_urls=os.env("ALLOW_FILE_URLS", "") == "1",
+        allowed_hosts=hosts,
+        max_fetches=_int_env("MAX_FETCHES", 4, 1, 64),
+        max_repo_bytes=_int_env("MAX_REPO_MB", 100, 1, 10000) * 1024 * 1024,
+        list_ttl_s=_int_env("LIST_TTL_S", 600, 0, 86400),
+        fail_ttl_s=_int_env("FAIL_TTL_S", 60, 0, 3600),
+        rate_limit=_int_env("RATE_LIMIT", 20, 0, 100000),
+        git=os.env("GIT", "git"))

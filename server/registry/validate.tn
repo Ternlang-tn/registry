@@ -1,0 +1,284 @@
+# Input validation: repository URLs, versions, package names, percent-decoding.
+# Everything that reaches git or the file system passes through here first.
+
+const MAX_URL = 256
+const MAX_VERSION = 64
+
+fn _is_lower(c: int) bool:
+    return c >= 97 and c <= 122
+
+fn _is_upper(c: int) bool:
+    return c >= 65 and c <= 90
+
+fn _is_digit(c: int) bool:
+    return c >= 48 and c <= 57
+
+fn _is_alnum(c: int) bool:
+    return _is_lower(c) or _is_upper(c) or _is_digit(c)
+
+# One DNS label: [a-z0-9]([a-z0-9-]*[a-z0-9])?
+fn _host_label(s: str) bool:
+    if len(s) == 0 or len(s) > 63:
+        return false
+    for i in 0..len(s):
+        c = s.byte(i)
+        if not (_is_lower(c) or _is_digit(c) or c == 45):
+            return false
+    return s.byte(0) != 45 and s.byte(len(s) - 1) != 45
+
+# A lowercase DNS name with at least two labels whose last label is letters only
+# (so no IP literals, ports, user info, or "localhost").
+fn valid_host(h: str) bool:
+    if len(h) == 0 or len(h) > 253:
+        return false
+    labels = h.split(".")
+    if len(labels) < 2:
+        return false
+    for l in labels:
+        if not _host_label(l):
+            return false
+    last = labels[len(labels) - 1]
+    for i in 0..len(last):
+        if not _is_lower(last.byte(i)):
+            return false
+    return true
+
+# One path segment of a repository URL: [A-Za-z0-9_][A-Za-z0-9._-]*, not "." or "..",
+# at most 100 bytes.
+fn _path_segment(s: str) bool:
+    if len(s) == 0 or len(s) > 100:
+        return false
+    first = s.byte(0)
+    if not (_is_alnum(first) or first == 95):
+        return false
+    for i in 0..len(s):
+        c = s.byte(i)
+        if not (_is_alnum(c) or c == 95 or c == 45 or c == 46):
+            return false
+    return true
+
+fn _path_ok(p: str, max_segments: int) bool:
+    segs = p.split("/")
+    if len(segs) == 0 or len(segs) > max_segments:
+        return false
+    for s in segs:
+        if not _path_segment(s):
+            return false
+    return true
+
+# The host of an https URL ("" if it isn't one).
+fn url_host(url: str) str:
+    if not url.starts_with("https://"):
+        return ""
+    rest = url[len("https://")..]
+    k = rest.find("/")
+    if k <= 0:
+        return ""
+    return rest[..k]
+
+# Why `url` is not an acceptable repository URL ("" if it is). `allowed_hosts` is the list
+# of hosts served (["*"]: any public DNS name). file:///abs/path URLs only when allow_file.
+fn url_problem(url: str, allowed_hosts: [str], allow_file: bool) str:
+    if len(url) == 0 or len(url) > MAX_URL:
+        return "the url must be 1 to 256 bytes"
+    if url.starts_with("file:///"):
+        if not allow_file:
+            return "only https:// urls are allowed"
+        if not _path_ok(url[len("file:///")..], 32):
+            return "bad file url"
+        return ""
+    if not url.starts_with("https://"):
+        return "only https:// urls are allowed"
+    rest = url[len("https://")..]
+    k = rest.find("/")
+    if k <= 0:
+        return "the url needs a host and a path"
+    host = rest[..k]
+    if not valid_host(host):
+        return "the host must be a plain lowercase DNS name (no port, user, or IP address)"
+    if not ("*" in allowed_hosts) and not (host in allowed_hosts):
+        return f"the host {host} is not one this registry serves"
+    if not _path_ok(rest[k + 1..], 8):
+        return "the path must be /-separated segments of letters, digits, `.`, `_`, `-` (no `..`, query, or trailing /)"
+    return ""
+
+fn valid_url(url: str, allowed_hosts: [str], allow_file: bool) bool:
+    return url_problem(url, allowed_hosts, allow_file) == ""
+
+# ---------------------------------------------------------------- versions
+
+struct Semver:
+    ok: bool
+    major, minor, patch: int
+    pre: [str]                  # the pre-release identifiers ([] for a release)
+
+fn _numeric(s: str) bool:
+    if len(s) == 0 or len(s) > 9:
+        return false
+    for i in 0..len(s):
+        if not _is_digit(s.byte(i)):
+            return false
+    return not (len(s) > 1 and s.byte(0) == 48)
+
+fn _pre_ident(s: str) bool:
+    if len(s) == 0 or len(s) > 20:
+        return false
+    all_digits = true
+    for i in 0..len(s):
+        c = s.byte(i)
+        if not (_is_alnum(c) or c == 45):
+            return false
+        if not _is_digit(c):
+            all_digits = false
+    if all_digits:
+        return _numeric(s)
+    return true
+
+# vMAJOR.MINOR.PATCH with an optional -pre.release (no build metadata, no leading zeros).
+fn parse_semver(v: str) Semver:
+    bad = Semver(false, 0, 0, 0, [])
+    if len(v) < 6 or len(v) > MAX_VERSION or not v.starts_with("v"):
+        return bad
+    body = v[1..]
+    pre: [str] = []
+    dash = body.find("-")
+    if dash >= 0:
+        for id in body[dash + 1..].split("."):
+            if not _pre_ident(id):
+                return bad
+            pre.push(id)
+        body = body[..dash]
+    nums = body.split(".")
+    if len(nums) != 3:
+        return bad
+    for n in nums:
+        if not _numeric(n):
+            return bad
+    return Semver(true, nums[0].to_int(0), nums[1].to_int(0), nums[2].to_int(0), pre)
+
+fn is_commit(v: str) bool:
+    if len(v) != 40:
+        return false
+    for i in 0..40:
+        c = v.byte(i)
+        if not (_is_digit(c) or (c >= 97 and c <= 102)):
+            return false
+    return true
+
+# A version the mirror accepts: a semver tag or a full 40-hex commit.
+fn valid_version(v: str) bool:
+    return parse_semver(v).ok or is_commit(v)
+
+fn _cmp_int(a: int, b: int) int:
+    return -1 if a < b else (1 if a > b else 0)
+
+fn _cmp_ident(a: str, b: str) int:
+    an = _numeric(a)
+    bn = _numeric(b)
+    if an and bn:
+        return _cmp_int(a.to_int(0), b.to_int(0))
+    if an:
+        return -1
+    if bn:
+        return 1
+    return -1 if a < b else (1 if a > b else 0)
+
+# Semantic-version precedence: -1, 0, or 1.
+fn compare(a: Semver, b: Semver) int:
+    c = _cmp_int(a.major, b.major)
+    if c == 0:
+        c = _cmp_int(a.minor, b.minor)
+    if c == 0:
+        c = _cmp_int(a.patch, b.patch)
+    if c != 0:
+        return c
+    if len(a.pre) == 0 or len(b.pre) == 0:
+        return _cmp_int(len(b.pre), len(a.pre))      # a release outranks its pre-releases
+    for i in 0..min(len(a.pre), len(b.pre)):
+        c = _cmp_ident(a.pre[i], b.pre[i])
+        if c != 0:
+            return c
+    return _cmp_int(len(a.pre), len(b.pre))
+
+# Valid semver tags, deduplicated, in ascending precedence.
+fn sort_versions(vs: [str]) [str]:
+    out: [str] = []
+    for v in vs:
+        if parse_semver(v).ok and not (v in out):
+            out.push(v)
+    # insertion sort: tag lists are short, and compare isn't a sort key
+    for i in 1..len(out):
+        j = i
+        while j > 0 and compare(parse_semver(out[j - 1]), parse_semver(out[j])) > 0:
+            t = out[j]
+            out[j] = out[j - 1]
+            out[j - 1] = t
+            j -= 1
+    return out
+
+# The newest release (no pre-release) in vs, or "".
+fn newest_release(vs: [str]) str:
+    best = ""
+    for v in sort_versions(vs):
+        if len(parse_semver(v).pre) == 0:
+            best = v
+    return best
+
+# ---------------------------------------------------------------- names and paths
+
+# ^[a-z][a-z0-9_]{1,39}$
+fn valid_name(n: str) bool:
+    if len(n) < 2 or len(n) > 40 or not _is_lower(n.byte(0)):
+        return false
+    for i in 0..len(n):
+        c = n.byte(i)
+        if not (_is_lower(c) or _is_digit(c) or c == 95):
+            return false
+    return true
+
+fn _hexval(c: int) int:
+    if _is_digit(c):
+        return c - 48
+    if c >= 97 and c <= 102:
+        return c - 87
+    if c >= 65 and c <= 70:
+        return c - 55
+    return -1
+
+# Strict percent-decoding of one path segment: %XX only (no `+` for space); None for a
+# malformed escape or a decoded control byte.
+fn percent_decode(s: str) Option[str]:
+    out = ""
+    i = 0
+    while i < len(s):
+        c = s.byte(i)
+        if c == 37:
+            if i + 2 >= len(s):
+                return None
+            hi = _hexval(s.byte(i + 1))
+            lo = _hexval(s.byte(i + 2))
+            if hi < 0 or lo < 0:
+                return None
+            v = hi * 16 + lo
+            if v < 32 or v == 127:
+                return None
+            out += chr(v)
+            i += 3
+        else:
+            if c < 32 or c == 127:
+                return None
+            out += s[i]
+            i += 1
+    return Some(out)
+
+# Percent-encodes everything but unreserved characters (so "/" and ":" become %2F, %3A).
+fn percent_encode(s: str) str:
+    out = ""
+    hexd = "0123456789ABCDEF"
+    for i in 0..len(s):
+        c = s.byte(i)
+        if _is_alnum(c) or c == 45 or c == 46 or c == 95 or c == 126:
+            out += s[i]
+        else:
+            out += "%" + hexd[c >> 4] + hexd[c & 15]
+    return out

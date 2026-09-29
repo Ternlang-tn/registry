@@ -1,0 +1,85 @@
+# The package index (INDEX_DIR/packages/NAME.txt) and advisories (INDEX_DIR/advisories/ID.txt).
+import fs
+
+struct Package:
+    name: str
+    url: str
+    description: str
+    keywords: str
+
+struct Advisory:
+    id: str
+    package: str
+    versions: str               # "v1.0.0, v1.0.1" or "< v1.2.3"
+    fixed: str
+    summary: str
+
+fn field(text: str, key: str) str:
+    for raw in text.split("\n"):
+        line = raw.strip_suffix("\r")
+        if line.starts_with(key + ":"):
+            return line[len(key) + 1..].trim()
+    return ""
+
+# ^[A-Z][A-Z0-9-]{2,39}$
+fn valid_advisory_id(id: str) bool:
+    if len(id) < 3 or len(id) > 40:
+        return false
+    for i in 0..len(id):
+        c = id.byte(i)
+        if not ((c >= 65 and c <= 90) or (c >= 48 and c <= 57) or (c == 45 and i > 0)):
+            return false
+    return true
+
+# The index's packages with valid names, sorted by name.
+fn packages(index_dir: str) [Package]:
+    out: [Package] = []
+    dir = index_dir + "/packages"
+    for f in fs.list(dir).sorted():
+        if not f.ends_with(".txt"):
+            continue
+        name = f[..len(f) - 4]
+        if not valid_name(name):
+            continue
+        text = fs.read(dir + "/" + f)
+        out.push(Package(name, field(text, "url"), field(text, "description"), field(text, "keywords")))
+    return out
+
+fn find_package(index_dir: str, name: str) Option[Package]:
+    if not valid_name(name):
+        return None
+    text = fs.read(index_dir + "/packages/" + name + ".txt")
+    if text == "":
+        return None
+    return Some(Package(name, field(text, "url"), field(text, "description"), field(text, "keywords")))
+
+fn advisories(index_dir: str) [Advisory]:
+    out: [Advisory] = []
+    dir = index_dir + "/advisories"
+    for f in fs.list(dir).sorted():
+        if not f.ends_with(".txt"):
+            continue
+        id = f[..len(f) - 4]
+        if not valid_advisory_id(id):
+            continue
+        t = fs.read(dir + "/" + f)
+        out.push(Advisory(id, field(t, "package"), field(t, "versions"), field(t, "fixed"), field(t, "summary")))
+    return out
+
+fn advisories_text(index_dir: str) str:
+    out = ""
+    for a in advisories(index_dir):
+        out += f"id: {a.id}\npackage: {a.package}\nversions: {a.versions}\nfixed: {a.fixed}\nsummary: {a.summary}\n\n"
+    return out
+
+# Whether `version` is one an advisory's `versions:` covers.
+fn affects(a: Advisory, version: str) bool:
+    spec = a.versions.trim()
+    v = parse_semver(version)
+    if spec.starts_with("<"):
+        bound = parse_semver(spec[1..].trim())
+        return v.ok and bound.ok and compare(v, bound) < 0
+    for part in spec.split(","):
+        if part.trim() == version:
+            return true
+    return false

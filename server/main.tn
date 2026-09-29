@@ -1,0 +1,64 @@
+# registry-server: the Tern package mirror and website.
+#
+#   registry-server                          serve (config from the environment, see README.md)
+#   registry-server inspect URL VERSION [NAME]
+#                                            fetch one version into a scratch directory, check
+#                                            it against the package rules, and print its commit,
+#                                            h1 hash, capabilities, and NAME.tn's header comment
+#                                            (used by tools/check.tn --fetch; runs no package code)
+import fs
+import log
+import os
+import registry
+import roost
+
+fn inspect(cfg: registry.Config, args: [str]) Result[int, str]:
+    if len(args) < 2 or len(args) > 3:
+        return Err("usage: registry-server inspect URL VERSION [NAME]")
+    url = args[0]
+    version = args[1]
+    why = registry.url_problem(url, cfg.allowed_hosts, cfg.allow_file_urls)
+    if why != "":
+        return Err("invalid url: " + why)
+    if not registry.valid_version(version):
+        return Err("invalid version: " + version)
+    scratch = fs.temp_dir("reg-inspect")
+    c = cfg
+    c.data_dir = scratch
+    st = registry.new_state(c)?
+    r = registry.fetch_package(st, url, version)
+    fs.remove_all(scratch)
+    got = r?
+    print(f"commit: {got.commit}")
+    print(f"hash: {registry.h1(got.files)}")
+    print(f"caps: {registry.caps(got.files)}")
+    print(f"files: {len(got.files)}")
+    if len(args) == 3:
+        name = args[2]
+        found = false
+        for f in got.files:
+            if f.path == name + ".tn":
+                found = true
+                header = registry.header_comment(f.data)
+                if header.trim() == "":
+                    return Err(f"{name}.tn has no header comment (the package's API documentation)")
+                print("header:")
+                for line in header.trim().split("\n"):
+                    print("  | " + line)
+        if not found:
+            return Err(f"no {name}.tn at the top level")
+    return Ok(0)
+
+fn main() Result[int, str]:
+    args = os.args()[1..]
+    cfg = registry.from_env()
+    if len(args) > 0 and args[0] == "inspect":
+        return inspect(cfg, args[1..])
+    if len(args) > 0:
+        return Err("usage: registry-server [inspect URL VERSION [NAME]]")
+    if cfg.allow_file_urls:
+        log.warn("ALLOW_FILE_URLS=1: serving file:/// upstreams (for tests only)")
+    st = registry.new_state(cfg)?
+    log.info_with("registry starting", {"port": str(cfg.port), "data": cfg.data_dir, "index": cfg.index_dir})
+    roost.serve(registry.routes(st), cfg.port)
+    return Ok(0)

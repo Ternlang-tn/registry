@@ -1,0 +1,197 @@
+# Talking to upstream repositories. git runs with an argument list (never a shell), a
+# locked-down configuration, a timeout, a size limit, and a cap on how many run at once.
+import fs
+import os
+import task
+import time
+import log
+
+struct Fetched:
+    commit: str
+    files: [File]
+
+fn _git_env(cfg: Config) [str]:
+    protos = "https:file" if cfg.allow_file_urls else "https"
+    return ["GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL=/dev/null",
+        "GIT_ALLOW_PROTOCOL=" + protos, "GIT_NO_REPLACE_OBJECTS=1", "GIT_LFS_SKIP_SMUDGE=1",
+        "GIT_HTTP_LOW_SPEED_LIMIT=1000", "GIT_HTTP_LOW_SPEED_TIME=30", "LC_ALL=C"]
+
+fn _git_options(cfg: Config) [str]:
+    opts = ["-c", "protocol.allow=never", "-c", "protocol.https.allow=always"]
+    if cfg.allow_file_urls:
+        opts.extend(["-c", "protocol.file.allow=always"])
+    opts.extend(["-c", "http.followRedirects=false", "-c", "transfer.fsckObjects=true",
+        "-c", "credential.helper=", "-c", "core.askPass=", "-c", "core.hooksPath=/dev/null",
+        "-c", "submodule.recurse=false", "-c", "init.defaultBranch=main"])
+    return opts
+
+fn dir_size(dir: str) int:
+    total = 0
+    for f in fs.walk(dir):
+        total += fs.stat(f).size
+    return total
+
+fn _acquire(st: State) bool:
+    deadline = time.mono_ms() + st.cfg.upstream_timeout_s * 1000
+    while time.mono_ms() < deadline:
+        if st.running.add(1) <= st.cfg.max_fetches:
+            return true
+        st.running.add(-1)
+        task.sleep(50)
+    return false
+
+# Runs git with args (every value checked by the caller: nothing starts with "-" except the
+# options written here). Returns its stdout. `watch`: a directory that must stay under the
+# size limit while git runs. `work`: a scratch directory for its output.
+fn run_git(st: State, args: [str], input: str, watch: str, work: str) Result[str, str]:
+    if not _acquire(st):
+        return Err("busy: too many upstream fetches, try again")
+    all = _git_options(st.cfg)
+    all.extend(args)
+    out_file = work + "/git.out"
+    err_file = work + "/git.err"
+    p = os.spawn_with(st.cfg.git, all, os.ProcOpts("", _git_env(st.cfg), out_file, err_file))
+    if not p.ok():
+        st.running.add(-1)
+        return Err("can't run git: " + os.error())
+    if input != "":
+        p.write(input)
+    p.close_input()
+    start = time.mono_ms()
+    status = p.wait_ms(100)
+    why = ""
+    while status == -1:
+        if time.mono_ms() - start > st.cfg.upstream_timeout_s * 1000:
+            why = "upstream timed out"
+        elif watch != "" and dir_size(watch) > st.cfg.max_repo_bytes:
+            why = "the repository is too big"
+        if why != "":
+            p.kill(9)
+            p.wait()
+            break
+        status = p.wait_ms(200)
+    st.running.add(-1)
+    if why != "":
+        return Err(why)
+    if status != 0:
+        detail = fs.read(err_file).trim()
+        log.warn_with("git failed", {"args": " ".join(args), "status": str(status), "err": detail[..500]})
+        return Err("upstream error")
+    return Ok(fs.read(out_file))
+
+# The repository's tags that are versions, each with the commit it points to (annotated tags
+# peeled).
+fn ls_remote(st: State, url: str) Result[{str: str}, str]:
+    work = fs.temp_dir("reg-ls")
+    r = run_git(st, ["ls-remote", "--tags", "--", url], "", "", work)
+    fs.remove_all(work)
+    text = r?
+    tags: {str: str} = {}
+    peeled: {str: str} = {}
+    for line in text.split("\n"):
+        parts = line.split("\t")
+        if len(parts) != 2 or not parts[1].starts_with("refs/tags/") or not is_commit(parts[0]):
+            continue
+        name = parts[1][len("refs/tags/")..]
+        if name.ends_with("^{}"):
+            name = name[..len(name) - 3]
+            if parse_semver(name).ok:
+                peeled[name] = parts[0]
+        elif parse_semver(name).ok:
+            tags[name] = parts[0]
+    for k, v in peeled:
+        tags[k] = v
+    return Ok(tags)
+
+struct Entry:
+    mode: str
+    kind: str
+    sha: str
+    size: int
+    path: str
+
+fn _parse_tree(text: str) Result[[Entry], str]:
+    out: [Entry] = []
+    for rec in text.split("\x00"):
+        if rec == "":
+            continue
+        tab = rec.find("\t")
+        if tab < 0:
+            return Err("unexpected ls-tree output")
+        meta = rec[..tab].split(" ").filter(fn(x) x != "")
+        if len(meta) != 4:
+            return Err("unexpected ls-tree output")
+        out.push(Entry(meta[0], meta[1], meta[2], meta[3].to_int(-1), rec[tab + 1..]))
+    return Ok(out)
+
+fn _check_entries(entries: [Entry]) str:
+    paths: [str] = []
+    sizes: [int] = []
+    for e in entries:
+        if e.mode == "120000":
+            return f"a symlink: {e.path}"
+        if e.mode == "160000":
+            return f"a submodule: {e.path}"
+        if e.kind != "blob" or (e.mode != "100644" and e.mode != "100755") or e.size < 0:
+            return f"not a regular file: {e.path}"
+        paths.push(e.path)
+        sizes.push(e.size)
+    return files_problem(paths, sizes)
+
+# Reads blobs from `git cat-file --batch` output, in order.
+fn _parse_batch(text: str, entries: [Entry]) Result[[File], str]:
+    out: [File] = []
+    at = 0
+    for e in entries:
+        nl = text.find_from("\n", at)
+        if nl < 0:
+            return Err("short cat-file output")
+        head = text[at..nl].split(" ")
+        if len(head) != 3 or head[0] != e.sha or head[1] != "blob" or head[2].to_int(-1) != e.size:
+            return Err("unexpected cat-file output")
+        data = text[nl + 1..nl + 1 + e.size]
+        if len(data) != e.size:
+            return Err("short cat-file output")
+        out.push(File(e.path, data))
+        at = nl + 1 + e.size + 1
+    return Ok(out)
+
+fn _fetch_in(st: State, url: str, version: str, work: str) Result[Fetched, str]:
+    repo = work + "/repo.git"
+    run_git(st, ["init", "--quiet", "--bare", "--template=", "--", repo], "", "", work)?
+    gd = "--git-dir=" + repo
+    want = ""
+    if is_commit(version):
+        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, version], "", repo, work)?
+        want = version
+    else:
+        ref = "refs/tags/" + version
+        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, "+" + ref + ":" + ref], "", repo, work)?
+        want = ref
+    commit = run_git(st, [gd, "rev-parse", "--verify", "--quiet", "--end-of-options", want + "^{commit}"], "", "", work)?.trim()
+    if not is_commit(commit) or (is_commit(version) and commit != version):
+        return Err("the version isn't a commit")
+    if dir_size(repo) > st.cfg.max_repo_bytes:
+        return Err("the repository is too big")
+    entries = _parse_tree(run_git(st, [gd, "ls-tree", "-r", "-z", "-l", "--full-tree", commit], "", "", work)?)?
+    why = _check_entries(entries)
+    if why != "":
+        return Err("rejected: " + why)
+    shas = ""
+    for e in entries:
+        shas += e.sha + "\n"
+    blobs = run_git(st, [gd, "cat-file", "--batch"], shas, "", work)?
+    files = _parse_batch(blobs, entries)?
+    return Ok(Fetched(commit, files))
+
+# The package files of url at version (a vX.Y.Z tag or a commit), checked against the
+# package rules, from a fresh scratch directory that is removed afterwards.
+fn fetch_package(st: State, url: str, version: str) Result[Fetched, str]:
+    if not valid_url(url, st.cfg.allowed_hosts, st.cfg.allow_file_urls) or not valid_version(version):
+        return Err("invalid url or version")
+    work = fs.temp_dir("reg-fetch")
+    if work == "":
+        return Err("no scratch space")
+    r = _fetch_in(st, url, version, work)
+    fs.remove_all(work)
+    return r

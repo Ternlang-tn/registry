@@ -1,0 +1,186 @@
+# The HTTP side: the mirror protocol (/mod, /sum), the website (/, /p/NAME), advisories and
+# conflicts. Every error is a short message; package-provided text is always HTML-escaped.
+import html
+import json
+import roost
+
+struct ErrorBody:
+    error: str
+
+fn _error(code: int, msg: str) roost.Response:
+    res = roost.status(code, json.encode(ErrorBody(msg)) + "\n")
+    res.content_type = "application/json"
+    return res
+
+fn _fail(msg: str) roost.Response:
+    if msg.starts_with("busy") or msg == "upstream timed out" or msg == "storage error":
+        return _error(503, msg)
+    return _error(404, msg)
+
+fn _plain(body: str) roost.Response:
+    return roost.text(body)
+
+fn _info_json(i: Info) roost.Response:
+    return roost.json(json.encode(i) + "\n")
+
+# The repository URL in the first segment of `rest`, and what follows it.
+fn _split_url(st: State, rest: str) Result[(str, str), str]:
+    k = rest.find("/")
+    if k <= 0:
+        return Err("not found")
+    match percent_decode(rest[..k]):
+        Some(url):
+            why = url_problem(url, st.cfg.allowed_hosts, st.cfg.allow_file_urls)
+            if why != "":
+                return Err("invalid url: " + why)
+            return Ok((url, rest[k + 1..]))
+        None:
+            return Err("invalid url encoding")
+
+fn handle_mod(st: State, req: roost.Request) roost.Response:
+    match _split_url(st, req.path.strip_prefix("/mod/")):
+        Err(e):
+            return _error(404, e)
+        Ok(parts):
+            url = parts.0
+            tail = parts.1
+            if tail == "@v/list":
+                match versions(st, url):
+                    Ok(vs):
+                        return _plain("".join(vs.map(fn(v) v + "\n")))
+                    Err(e):
+                        return _fail(e)
+            if tail == "@latest":
+                match latest(st, url):
+                    Ok(i):
+                        return _info_json(i)
+                    Err(e):
+                        return _fail(e)
+            if not tail.starts_with("@v/"):
+                return _error(404, "not found")
+            file = tail[3..]
+            ext = ".info" if file.ends_with(".info") else (".tar" if file.ends_with(".tar") else "")
+            if ext == "":
+                return _error(404, "not found")
+            v = file[..len(file) - len(ext)]
+            if not valid_version(v):
+                return _error(404, "invalid version")
+            match ensure(st, url, v):
+                Ok(i):
+                    if ext == ".info":
+                        return _info_json(i)
+                    res = roost.status(200, cached_tar(st, url, v))
+                    res.content_type = "application/x-tar"
+                    return res
+                Err(e):
+                    return _fail(e)
+
+fn handle_sum(st: State, req: roost.Request) roost.Response:
+    match _split_url(st, req.path.strip_prefix("/sum/")):
+        Err(e):
+            return _error(404, e)
+        Ok(parts):
+            if not valid_version(parts.1):
+                return _error(404, "invalid version")
+            match sum_line(st, parts.0, parts.1):
+                Ok(line):
+                    return _plain(line + "\n")
+                Err(e):
+                    return _fail(e)
+
+# ---------------------------------------------------------------- pages
+
+fn _e(s: str) str:
+    return html.escape(s)
+
+fn _page(title: str, body: str) roost.Response:
+    doc = f"""
+        <!doctype html>
+        <html lang="en"><head><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>{_e(title)}</title>
+        <style>
+        body{{font:15px/1.5 system-ui,sans-serif;max-width:52rem;margin:2rem auto;padding:0 1rem;color:#1d1d1f;background:#fff}}
+        a{{color:#0b57d0}} table{{border-collapse:collapse;width:100%}} td,th{{text-align:left;padding:.3rem .6rem;border-bottom:1px solid #ddd;vertical-align:top}}
+        pre{{background:#f5f5f7;padding:1rem;overflow-x:auto}} code{{font-size:13px}} .caps{{font-family:monospace;color:#8a3b00}}
+        .adv{{background:#fff4f2;border-left:4px solid #c5221f;padding:.5rem 1rem;margin:1rem 0}}
+        @media (prefers-color-scheme: dark){{body{{background:#161617;color:#e8e8ea}} a{{color:#8ab4f8}} pre{{background:#232325}} .adv{{background:#2d1a19}} td,th{{border-color:#333}} .caps{{color:#f0a060}}}}
+        </style></head><body>
+        <p><a href="/">Tern packages</a> · <a href="/advisories">advisories</a></p>
+        {body}
+        </body></html>
+        """
+    return roost.html(doc)
+
+fn _caps_html(caps: str) str:
+    return "<span class=\"caps\">" + _e(caps if caps != "" else "(none)") + "</span>"
+
+fn home(st: State) roost.Response:
+    rows = ""
+    for p in packages(st.cfg.index_dir):
+        caps = "<em>not fetched yet</em>"
+        if valid_url(p.url, st.cfg.allowed_hosts, st.cfg.allow_file_urls) and latest_cached(st, p.url) is Some(i):
+            caps = _caps_html(i.caps)
+        rows += f"<tr><td><a href=\"/p/{p.name}\">{_e(p.name)}</a></td><td>{_e(p.description)}</td><td>{caps}</td></tr>\n"
+    body = "<h1>Tern packages</h1>\n<p><code>tern add NAME</code> adds one to your project. Capabilities: what a package's code can reach (net, fs, os, db, c, and other packages).</p>\n"
+    body += "<table><tr><th>name</th><th>description</th><th>capabilities (latest fetched)</th></tr>\n" + rows + "</table>"
+    return _page("Tern packages", body)
+
+fn package_page(st: State, name: str) roost.Response:
+    p = Package("", "", "", "")
+    match find_package(st.cfg.index_dir, name):
+        Some(found):
+            p = found
+        None:
+            res = _page("not found", "<h1>No such package</h1>")
+            return roost.with_status(res, 404)
+    body = f"<h1>{_e(p.name)}</h1>\n<p>{_e(p.description)}</p>\n"
+    body += f"<p><code>tern add {_e(p.name)}</code> · <code>{_e(p.url)}</code></p>\n"
+    for a in advisories(st.cfg.index_dir):
+        if a.package == p.name:
+            body += f"<div class=\"adv\"><strong>{_e(a.id)}</strong>: {_e(a.summary)}<br>affected: {_e(a.versions)} · fixed in: {_e(a.fixed)}</div>\n"
+    if not valid_url(p.url, st.cfg.allowed_hosts, st.cfg.allow_file_urls):
+        body += "<p>This entry's url is not one the mirror serves.</p>"
+        return _page(p.name, body)
+    match latest(st, p.url):
+        Ok(i):
+            api = ""
+            if tar_file(cached_tar(st, p.url, i.version), p.name + ".tn") is Some(src):
+                api = header_comment(src)
+            body += f"<h2>{_e(i.version)}</h2>\n<p>capabilities: {_caps_html(i.caps)}<br>commit <code>{_e(i.commit)}</code><br>hash <code>{_e(i.hash)}</code><br>first fetched {_e(i.time)}</p>\n"
+            body += "<h2>API</h2>\n<pre><code>" + _e(api if api != "" else "(no header comment in " + p.name + ".tn)") + "</code></pre>\n"
+        Err(e):
+            body += f"<p>Can't fetch the latest version: {_e(e)}</p>\n"
+    vs = versions(st, p.url).unwrap_or([])
+    if len(vs) > 0:
+        body += "<h2>Versions</h2>\n<ul>\n"
+        for v in vs.reversed():
+            flag = ""
+            for a in advisories(st.cfg.index_dir):
+                if a.package == p.name and affects(a, v):
+                    flag += " <strong>(" + _e(a.id) + ")</strong>"
+            body += f"<li><code>{_e(v)}</code>{flag}</li>\n"
+        body += "</ul>\n"
+    return _page(p.name, body)
+
+fn _headers(req: roost.Request, next: fn(roost.Request) roost.Response) roost.Response:
+    res = next(req)
+    res.set_header("X-Content-Type-Options", "nosniff")
+    res.set_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'")
+    res.set_header("Referrer-Policy", "no-referrer")
+    return res
+
+fn routes(st: State) roost.Router:
+    r = roost.router()
+    r.get("/", fn(req) home(st))
+    r.get("/p/{name}", fn(req) package_page(st, req.param("name")))
+    r.get("/advisories", fn(req) _plain(advisories_text(st.cfg.index_dir)))
+    r.get("/conflicts", fn(req) _plain(conflicts_text(st)))
+    r.get("/mod/{*rest}", fn(req) handle_mod(st, req))
+    r.get("/sum/{*rest}", fn(req) handle_sum(st, req))
+    r.fallback(fn(req) _error(404, "not found"))
+    if st.cfg.rate_limit > 0:
+        r.layer(roost.rate_limit(float(st.cfg.rate_limit), st.cfg.rate_limit * 5))
+    r.max_connections(1024)
+    r.wrap(_headers)
+    return r
