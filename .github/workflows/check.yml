@@ -1,0 +1,68 @@
+# Validates the package index on every pull request with tools/check.tn.
+#
+# Security: this runs on `pull_request` (not `pull_request_target`), so the PR gets no secrets
+# and a read-only token. The check that judges the PR is the *base* branch's tools/check.tn
+# and server/, so a PR can't weaken the check it is judged by; the PR checkout is only data.
+# check.tn never runs package code (no builds, no tests); --fetch downloads each new or
+# changed package's newest tag with the mirror's hardened git code and prints its h1 hash and
+# capabilities for the reviewer. Exit status 2 fails the job on purpose: a url change or a
+# removal needs a maintainer's review.
+name: check
+
+on:
+  pull_request:
+    paths:
+      - "packages/**"
+      - "advisories/**"
+      - "tools/**"
+      - "server/**"
+
+permissions:
+  contents: read
+
+jobs:
+  index:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # TODO: pin actions/checkout to a full commit SHA.
+      - name: Check out the base branch (the trusted checker)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: base
+          persist-credentials: false
+
+      - name: Check out the pull request (data only)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: pr
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Make the base commit available in the PR checkout
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git -C pr fetch --no-tags --quiet origin "$BASE_SHA"
+
+      - name: Install tern
+        # TODO(placeholder): replace TERN_REPO_URL with the Tern repository's real URL and
+        # pin TERN_REF to a release tag or commit.
+        env:
+          TERN_REPO_URL: https://TODO-TERN-REPO-URL.invalid/tern.git
+          TERN_REF: main
+        run: |
+          git clone --quiet --depth 1 --branch "$TERN_REF" -- "$TERN_REPO_URL" "$RUNNER_TEMP/tern"
+          (cd "$RUNNER_TEMP/tern" && ./install.sh)
+          echo "$RUNNER_TEMP/tern/bin" >> "$GITHUB_PATH"
+
+      - name: Test the checker and the mirror (base branch)
+        working-directory: base
+        run: tern test
+
+      - name: Check the index
+        working-directory: base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: tern run tools/check.tn -- --index ../pr --base "$BASE_SHA" --fetch --server server/main.tn

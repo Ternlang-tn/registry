@@ -271,6 +271,15 @@ fn read_base(dir: str, base: str) Result[{str: Entry}, str]:
 
 # ---------------------------------------------------------------- advisories
 
+fn is_commit(v: str) bool:
+    if len(v) != 40:
+        return false
+    for i in 0..40:
+        c = v.byte(i)
+        if not (digit(c) or (c >= 97 and c <= 102)):
+            return false
+    return true
+
 fn valid_version(v: str) bool:
     if not v.starts_with("v"):
         return false
@@ -324,7 +333,7 @@ fn check_advisories(dir: str, index: {str: Entry}, r: mut Report):
             error(&r, where, "`versions:` is missing")
         else:
             for v in vs.split(","):
-                if not valid_version(v.trim()) and not (v.trim().to_int(-1) == -1 and len(v.trim()) == 40):
+                if not valid_version(v.trim()) and not is_commit(v.trim()):
                     error(&r, where, f"bad version `{v.trim()}` in `versions:`")
         fixed = vals.get("fixed", "")
         if fixed != "none" and not valid_version(fixed):
