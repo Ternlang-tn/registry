@@ -1,0 +1,221 @@
+# The mirror protocol end to end: a real server on a free port, local bare repositories as
+# upstreams (ALLOW_FILE_URLS), a fresh data directory per test.
+import crypto
+import fs
+import os
+import registry
+import roost
+import task
+import testing
+import testkit
+
+fn sample() {str: str}:
+    return {
+        "foo.tn": "# foo: does things.\n#   hello() str\nimport os\nimport fs\nimport csvx\n\nextern \"x.h\":\n    fn c_thing() int\n\nfn hello() str:\n    return \"hi\"\n",
+        "foo_test.tn": "import roost\nimport testing\n",
+        "util/helper.tn": "from sqlite import open\n",
+        "data/blob.bin": "bin\x00\xff\x01data",
+        "README.md": "hello\r\nworld\r\n",
+    }
+
+fn test_list_latest_info_tar_sum():
+    up = testkit.upstream(sample(), ["v0.9.0", "v1.0.0", "not-a-version", "v1.2.0-rc.1"])
+    m = testkit.start()
+    res = testkit.get(testkit.mod_url(m, up.url, "@v/list"))
+    testing.eq_int(res.status, 200)
+    testing.eq_str(res.body, "v0.9.0\nv1.0.0\nv1.2.0-rc.1\n")
+
+    latest = testkit.get(testkit.mod_url(m, up.url, "@latest"))
+    testing.eq_int(latest.status, 200)
+    li = testkit.info_of(latest)
+    testing.eq_str(li.version, "v1.0.0")
+    commit = testkit.git(up.work, ["rev-parse", "v1.0.0^{commit}"])
+    testing.eq_str(li.commit, commit)
+    testing.eq_str(li.caps, "c,db,dep:csvx,fs,os")
+    testing.is_true(li.hash.starts_with("h1:") and len(li.hash) == 67, "an h1 hash")
+    testing.is_true(li.time.ends_with("Z") and len(li.time) == 20, "an RFC 3339 time: " + li.time)
+
+    info = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info"))
+    testing.eq_int(info.status, 200)
+    testing.eq_str(info.body, latest.body)
+
+    tar = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.tar"))
+    testing.eq_int(tar.status, 200)
+    testing.eq_str(tar.content_type, "application/x-tar")
+    files = registry.untar(tar.body).unwrap()
+    testing.eq_strs(files.map(fn(f) f.path), ["README.md", "data/blob.bin", "foo.tn", "foo_test.tn", "util/helper.tn"])
+    testing.eq_str(files[1].data, "bin\x00\xff\x01data")
+    testing.eq_str(files[0].data, "hello\r\nworld\r\n")
+
+    sum = testkit.get(m.base + "/sum/" + registry.percent_encode(up.url) + "/v1.0.0")
+    testing.eq_int(sum.status, 200)
+    testing.eq_str(sum.body, f"v1.0.0 {commit} {li.hash}\n")
+
+    # a commit works as a version too, and is its own version string
+    c = testkit.get(testkit.mod_url(m, up.url, "@v/" + commit + ".info"))
+    testing.eq_int(c.status, 200)
+    ci = testkit.info_of(c)
+    testing.eq_str(ci.version, commit)
+    testing.eq_str(ci.hash, li.hash)
+
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/v9.9.9.info")).status, 404)
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/" + "0" * 40 + ".info")).status, 404)
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.zip")).status, 404)
+    log = fs.read(m.data + "/sums.log")
+    testing.includes(log, f"{up.url} v1.0.0 {commit} {li.hash} {li.time}\n")
+    testkit.stop(m)
+
+fn test_hash_matches_untarred_files():
+    up = testkit.upstream(sample(), ["v1.0.0"])
+    m = testkit.start()
+    i = testkit.info_of(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info")))
+    body = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.tar")).body
+    dir = fs.temp_dir("reguntar")
+    fs.write(dir + "/p.tar", body)
+    out = dir + "/out"
+    fs.mkdir(out)
+    r = os.run("tar", ["-x", "-f", dir + "/p.tar", "-C", out])
+    testing.eq_int(r.status, 0)
+    testing.eq_str(testkit.h1_of_dir(out), i.hash)
+    # and h1 by the definition, from the upstream checkout itself (without .git)
+    files: [registry.File] = []
+    for p in fs.walk(up.work):
+        rel = p[len(up.work) + 1..]
+        if not rel.starts_with(".git/"):
+            files.push(registry.File(rel, fs.read(p)))
+    testing.eq_str(registry.h1(files), i.hash)
+    # the tar is deterministic: packing the same files again gives the same bytes
+    testing.eq_str(registry.tar(registry.untar(body).unwrap()), body)
+    fs.remove_all(dir)
+    testkit.stop(m)
+
+fn test_moved_tag_keeps_first_version():
+    up = testkit.upstream(sample(), ["v1.0.0"])
+    m = testkit.start()
+    first = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info")).body
+    tar1 = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.tar")).body
+    old = testkit.info_of(roost.Response(200, "", first, "", 0)).commit
+
+    # the upstream moves v1.0.0 to a new commit with different code
+    moved = testkit.commit_more(up, {"foo.tn": "# foo: now evil.\nimport net\n"})
+    testkit.git(up.work, ["tag", "-f", "v1.0.0"])
+    testkit.push(up)
+
+    testing.eq_str(testkit.get(testkit.mod_url(m, up.url, "@v/list")).body, "v1.0.0\n")
+    testing.eq_str(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info")).body, first)
+    testing.eq_str(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.tar")).body, tar1)
+    conflicts = testkit.get(m.base + "/conflicts").body
+    testing.includes(conflicts, f"{up.url} v1.0.0 {old} {moved}")
+    testing.eq_int(len(conflicts.trim().split("\n")), 1)
+    testkit.get(testkit.mod_url(m, up.url, "@v/list"))          # seen again: not recorded twice
+    testing.eq_int(len(testkit.get(m.base + "/conflicts").body.trim().split("\n")), 1)
+    testkit.stop(m)
+
+    # a restarted server still serves the first version
+    m2 = testkit.start_with(testkit.config(m.data, m.index))
+    testing.eq_str(testkit.get(testkit.mod_url(m2, up.url, "@v/v1.0.0.info")).body, first)
+    testing.eq_str(testkit.get(testkit.mod_url(m2, up.url, "@latest")).body, first)
+
+    # even with the cached files lost, sums.log wins: the moved tag is refused, not served
+    fs.remove_all(registry.mod_dir(m2.st, up.url))
+    res = testkit.get(testkit.mod_url(m2, up.url, "@v/v1.0.0.info"))
+    testing.eq_int(res.status, 404)
+    testing.includes(res.body, "no longer matches")
+    testing.eq_int(len(fs.read(m.data + "/sums.log").trim().split("\n")), 1)
+    testkit.stop(m2)
+
+fn test_one_fetch_for_concurrent_requests():
+    up = testkit.upstream(sample(), ["v1.0.0"])
+    m = testkit.start()
+    url = testkit.mod_url(m, up.url, "@v/v1.0.0.info")
+    hs: [task[str]] = []
+    for i in 0..8:
+        hs.push(task.spawn(fn() testkit.get(url).body))
+    bodies: [str] = []
+    for h in hs:
+        bodies.push(h.join())
+    for b in bodies:
+        testing.eq_str(b, bodies[0])
+    testing.includes(bodies[0], "\"version\":\"v1.0.0\"")
+    testing.eq_int(len(fs.read(m.data + "/sums.log").trim().split("\n")), 1)
+    testing.eq_int(m.st.running.load(), 0)
+    testing.eq_int(m.st.fetches.load(), 1)
+    testkit.stop(m)
+
+fn test_rejects_symlinks():
+    up = testkit.upstream({"foo.tn": "# foo\n"}, [])
+    os.run("ln", ["-s", "/etc/passwd", up.work + "/passwd.tn"])
+    testkit.git(up.work, ["add", "-A"])
+    testkit.git(up.work, ["commit", "-q", "-m", "link"])
+    testkit.git(up.work, ["tag", "v1.0.0"])
+    testkit.push(up)
+    m = testkit.start()
+    res = testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info"))
+    testing.eq_int(res.status, 404)
+    testing.includes(res.body, "symlink")
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.tar")).status, 404)
+    testing.eq_str(fs.read(m.data + "/sums.log"), "")
+    testkit.stop(m)
+
+fn test_rejects_dotdot_paths():
+    # git refuses to make such a tree, so build one by hand
+    up = testkit.upstream({"foo.tn": "# foo\n"}, [])
+    blob = testkit.git(up.work, ["hash-object", "-w", "foo.tn"])
+    fs.write(up.work + "/.git/mk1", f"100644 blob {blob}\tevil.tn\n")
+    sub = os.run_input("git", ["-C", up.work, "mktree"], fs.read(up.work + "/.git/mk1")).out.trim()
+    tree = os.run_input("git", ["-C", up.work, "mktree"], f"040000 tree {sub}\t..\n100644 blob {blob}\tfoo.tn\n").out.trim()
+    testing.eq_int(len(tree), 40)
+    commit = testkit.git(up.work, ["commit-tree", tree, "-m", "evil"])
+    testkit.git(up.work, ["tag", "v1.0.0", commit])
+    testkit.push(up)
+    m = testkit.start()
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/v1.0.0.info")).status, 404)
+    testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/" + commit + ".tar")).status, 404)
+    testing.eq_str(fs.read(m.data + "/sums.log"), "")
+    testkit.stop(m)
+
+fn test_path_rules():
+    for bad in ["../x.tn", "a/../b.tn", "a/./b", "/abs.tn", "a//b", ".git/config", "sub/.GIT/hooks/x",
+            "a\\b.tn", "caf\xc3\xa9.tn", "x\ny", "con:x", "", "a/" + "b" * 300]:
+        testing.is_true(registry.path_problem(bad) != "", "refused: " + bad)
+    for good in ["foo.tn", "a/b/c.txt", ".gitignore", "...", "a b.tn", ".github/workflows/x.yml"]:
+        testing.eq_str(registry.path_problem(good), "")
+    testing.includes(registry.files_problem(["a.tn", "A.tn"], [1, 1]), "case")
+    testing.includes(registry.files_problem(["sub/a.tn"], [1]), "top level")
+    testing.includes(registry.files_problem(["a.tn", "b"], [registry.MAX_PACKAGE_BYTES, 1]), "20 MB")
+    testing.eq_str(registry.files_problem(["a.tn", "b"], [registry.MAX_PACKAGE_BYTES - 1, 1]), "")
+
+fn test_long_paths_in_tar():
+    long = "d" * 90 + "/" + "e" * 60 + "/" + "f" * 60 + ".tn"
+    files = [registry.File("x.tn", "a"), registry.File(long, "b")]
+    back = registry.untar(registry.tar(files)).unwrap()
+    testing.eq_str(back[0].path, long)
+    testing.eq_str(back[1].data, "a")
+    testing.eq_int(registry.tar_split("d" * 90 + "/" + "e" * 90 + "/" + "f" * 60), -1)
+    testing.includes(registry.path_problem("d" * 90 + "/" + "e" * 90 + "/" + "f" * 60), "255")
+
+fn test_rejects_oversized_packages():
+    big = testkit.upstream({"foo.tn": "# foo\n"}, [])
+    fs.write(big.work + "/big.bin", crypto.random_bytes(21 * 1024 * 1024))
+    testkit.git(big.work, ["add", "-A"])
+    testkit.git(big.work, ["commit", "-q", "-m", "big"])
+    testkit.git(big.work, ["tag", "v1.0.0"])
+    testkit.push(big)
+    m = testkit.start()
+    res = testkit.get(testkit.mod_url(m, big.url, "@v/v1.0.0.info"))
+    testing.eq_int(res.status, 404)
+    testing.includes(res.body, "20 MB")
+    testkit.stop_and_clean(m)
+    testkit.remove(big)
+
+    # and a repository over MAX_REPO_MB is stopped while it downloads
+    small = testkit.upstream({"foo.tn": "# foo\n", "blob.bin": crypto.random_bytes(3 * 1024 * 1024)}, ["v1.0.0"])
+    index = fs.temp_dir("regindex")
+    cfg = testkit.config(fs.temp_dir("regdata"), index)
+    cfg.max_repo_bytes = 1024 * 1024
+    m2 = testkit.start_with(cfg)
+    res2 = testkit.get(testkit.mod_url(m2, small.url, "@v/v1.0.0.info"))
+    testing.eq_int(res2.status, 404)
+    testing.includes(res2.body, "too big")
+    testkit.stop_and_clean(m2)
+    testkit.remove(small)

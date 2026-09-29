@@ -1,7 +1,7 @@
 # registry-server: the Tern package mirror and website.
 #
 #   registry-server                          serve (config from the environment, see README.md)
-#   registry-server inspect URL VERSION [NAME]
+#   registry-server inspect URL VERSION|latest [NAME]
 #                                            fetch one version into a scratch directory, check
 #                                            it against the package rules, and print its commit,
 #                                            h1 hash, capabilities, and NAME.tn's header comment
@@ -20,12 +20,22 @@ fn inspect(cfg: registry.Config, args: [str]) Result[int, str]:
     why = registry.url_problem(url, cfg.allowed_hosts, cfg.allow_file_urls)
     if why != "":
         return Err("invalid url: " + why)
-    if not registry.valid_version(version):
+    if version != "latest" and not registry.valid_version(version):
         return Err("invalid version: " + version)
     scratch = fs.temp_dir("reg-inspect")
     c = cfg
     c.data_dir = scratch
     st = registry.new_state(c)?
+    if version == "latest":
+        tags = registry.ls_remote(st, url)
+        if tags is Err(e):
+            fs.remove_all(scratch)
+            return Err(e)
+        version = registry.newest_release(tags.unwrap().keys())
+        if version == "":
+            fs.remove_all(scratch)
+            return Err("no vX.Y.Z release tags")
+        print(f"version: {version}")
     r = registry.fetch_package(st, url, version)
     fs.remove_all(scratch)
     got = r?

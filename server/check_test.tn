@@ -1,0 +1,153 @@
+# tools/check.tn, the index validator, run the way CI runs it: on a git checkout of an index,
+# against a base commit.
+import fs
+import testing
+import testkit
+
+struct Index:
+    dir: str
+    base: str                   # the commit before the change
+
+fn write_entry(dir: str, name: str, url: str, description: str):
+    fs.write(f"{dir}/packages/{name}.txt", f"url: {url}\ndescription: {description}\nkeywords: test\n")
+
+# An index repository with `names` committed (each at https://github.com/owner/NAME).
+fn index_with(names: [str]) Index:
+    dir = fs.temp_dir("regidx")
+    fs.mkdir(dir + "/packages")
+    fs.mkdir(dir + "/advisories")
+    fs.write(dir + "/packages/.keep", "")
+    for n in names:
+        write_entry(dir, n, "https://github.com/owner/" + n, "the " + n + " package")
+    testkit.git(dir, ["init", "-q"])
+    testkit.git(dir, ["add", "-A"])
+    testkit.git(dir, ["commit", "-q", "-m", "base"])
+    return Index(dir, testkit.git(dir, ["rev-parse", "HEAD"]))
+
+fn check(ix: Index, extra: [str], env: [str]) testkit.Run:
+    args = ["run", testkit.repo_root() + "/tools/check.tn", "--", "--index", ix.dir, "--base", ix.base]
+    args.extend(extra)
+    return testkit.run_env("tern", args, env)
+
+fn test_clean_addition_passes():
+    ix = index_with(["csvkit", "geo"])
+    write_entry(ix.dir, "yaml_lite", "https://github.com/someone/tern-yaml", "YAML, the useful subset")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 0)
+    testing.includes(r.out, "checked 3 entries: 0 error(s), 0 for review")
+
+fn test_typosquats_are_refused():
+    ix = index_with(["csvkit", "geo"])
+    for name in ["csvkjt", "csvkt", "cvskit", "csv_kit", "csvkitt", "ge0"]:
+        write_entry(ix.dir, name, "https://github.com/evil/" + name, "totally the real one")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 1)
+    testing.includes(r.out, "`csvkjt` is too close to the package `csvkit` (one edit away)")
+    testing.includes(r.out, "`csvkt` is too close to the package `csvkit`")
+    testing.includes(r.out, "`cvskit` is too close to the package `csvkit`")           # swapped letters
+    testing.includes(r.out, "`csv_kit` is too close to the package `csvkit` (the same name without `_`)")
+    testing.includes(r.out, "`csvkitt` is too close to the package `csvkit`")
+    testing.includes(r.out, "`ge0` is too close to the package `geo`")
+
+fn test_standard_names_are_refused():
+    ix = index_with(["geo"])
+    for name in ["roost", "sqlite", "jsn", "json_", "r00st", "cryptoo", "web", "db", "tls"]:
+        write_entry(ix.dir, name, "https://github.com/evil/" + name, "a helpful replacement")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 1)
+    testing.includes(r.out, "`roost` is a standard-library module or first-party package")
+    testing.includes(r.out, "`sqlite` is a standard-library module or first-party package")
+    testing.includes(r.out, "`web` is a standard-library module or first-party package")
+    testing.includes(r.out, "`jsn` is too close to the built-in module `json`")
+    testing.includes(r.out, "`json_` is too close to the built-in module `json`")
+    testing.includes(r.out, "`cryptoo` is too close to the built-in module `crypto`")
+
+fn test_bad_urls_are_refused():
+    ix = index_with(["geo"])
+    bad = {
+        "plain_http": "http://github.com/a/b",
+        "query": "https://github.com/a/b?ref=x",
+        "ip_host": "https://140.82.112.3/a/b",
+        "dotdot": "https://github.com/a/../b",
+        "user_info": "https://me@github.com/a/b",
+        "port": "https://github.com:443/a/b",
+        "other_host": "https://evil.example/a/b",
+        "ssh_url": "git@github.com:a/b",
+        "dash_path": "https://github.com/--upload-pack=x/b",
+        "no_path": "https://github.com",
+    }
+    for name, url in bad:
+        write_entry(ix.dir, name, url, "x")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 1)
+    for name, url in bad:
+        testing.includes(r.out, f"error: packages/{name}.txt: ")
+    # and entries missing fields or with unknown keys
+    fs.write(ix.dir + "/packages/nodesc.txt", "url: https://github.com/a/nodesc\n")
+    fs.write(ix.dir + "/packages/extra.txt", "url: https://github.com/a/extra\ndescription: x\nbuild: make install\n")
+    fs.write(ix.dir + "/packages/longdesc.txt", "url: https://github.com/a/longdesc\ndescription: " + "x" * 200 + "\n")
+    fs.write(ix.dir + "/packages/Upper.txt", "url: https://github.com/a/upper\ndescription: x\n")
+    fs.write(ix.dir + "/packages/stray.md", "hi")
+    r2 = check(ix, [], [])
+    testing.includes(r2.out, "packages/nodesc.txt: `description:` is missing")
+    testing.includes(r2.out, "packages/extra.txt: unknown key `build`")
+    testing.includes(r2.out, "packages/longdesc.txt: the description is longer than 120 bytes")
+    testing.includes(r2.out, "packages/Upper.txt: the name must match")
+    testing.includes(r2.out, "packages/stray.md: only NAME.txt files belong in packages/")
+
+fn test_url_change_needs_review():
+    ix = index_with(["csvkit", "geo"])
+    write_entry(ix.dir, "csvkit", "https://github.com/new-owner/csvkit", "the csvkit package")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 2)
+    testing.includes(r.out, "review: packages/csvkit.txt: the url changed from https://github.com/owner/csvkit to https://github.com/new-owner/csvkit")
+
+fn test_removal_needs_review():
+    ix = index_with(["csvkit", "geo"])
+    fs.remove(ix.dir + "/packages/geo.txt")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 2)
+    testing.includes(r.out, "review: packages/geo.txt: the entry is removed")
+
+fn test_duplicate_url_and_bad_base():
+    ix = index_with(["csvkit"])
+    write_entry(ix.dir, "tablekit", "https://github.com/owner/csvkit", "same repo, new name")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 1)
+    testing.includes(r.out, "the same url as")
+    bad = testkit.run_env("tern", ["run", testkit.repo_root() + "/tools/check.tn", "--", "--index", ix.dir, "--base", "--output=/tmp/x"], [])
+    testing.eq_int(bad.status, 1)
+    testing.includes(bad.out, "bad base revision")
+
+fn test_advisories_are_checked():
+    ix = index_with(["csvkit"])
+    fs.write(ix.dir + "/advisories/TERN-2026-0001.txt", "package: csvkit\nversions: < v1.2.3\nfixed: v1.2.3\nsummary: quoted fields could run past the end of a row\n")
+    testing.eq_int(check(ix, [], []).status, 0)
+    fs.write(ix.dir + "/advisories/bad id.txt", "package: csvkit\n")
+    fs.write(ix.dir + "/advisories/TERN-2026-0002.txt", "package: nothere\nversions: 1.0\nfixed: soon\nsummary: x\n")
+    r = check(ix, [], [])
+    testing.eq_int(r.status, 1)
+    testing.includes(r.out, "advisories/bad id.txt: advisories are ID.txt")
+    testing.includes(r.out, "`package: nothere` is not in the index")
+    testing.includes(r.out, "bad version `1.0`")
+    testing.includes(r.out, "`fixed:` must be a version or `none`")
+
+fn test_fetch_reports_hash_and_caps():
+    up = testkit.upstream({"lib_ok.tn": "# lib_ok: a fine package.\n#   hi() str\nimport fs\n", "lib_ok_test.tn": "import os\n"}, ["v0.1.0", "v1.0.0"])
+    ix = index_with(["geo"])
+    fs.write(ix.dir + "/packages/lib_ok.txt", f"url: {up.url}\ndescription: fine\n")
+    env = ["ALLOW_FILE_URLS=1"]
+    server = testkit.repo_root() + "/server/main.tn"
+    r = check(ix, ["--fetch", "--server", server], env)
+    testing.eq_int(r.status, 0)
+    testing.includes(r.out, "version: v1.0.0")
+    testing.includes(r.out, "hash: h1:")
+    testing.includes(r.out, "caps: fs\n")
+    testing.includes(r.out, "| lib_ok: a fine package.")
+
+    # no header comment: refused
+    bare = testkit.upstream({"nohead.tn": "fn f():\n    pass\n"}, ["v1.0.0"])
+    fs.write(ix.dir + "/packages/nohead.txt", f"url: {bare.url}\ndescription: undocumented\n")
+    r2 = check(ix, ["--fetch", "--server", server], env)
+    testing.eq_int(r2.status, 1)
+    testing.includes(r2.out, "error: packages/nohead.txt: fetch: nohead.tn has no header comment")

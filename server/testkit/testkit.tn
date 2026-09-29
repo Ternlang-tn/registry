@@ -1,0 +1,137 @@
+# testkit: helpers for the tests. Local bare git repositories as upstreams, and the mirror on a
+# free port with a fresh data directory.
+import fs
+import json
+import os
+import registry
+import roost
+import testing
+
+struct Upstream:
+    work: str                   # a working clone we commit and tag in
+    bare: str                   # the bare repository the mirror fetches from
+    url: str                    # file:///...bare
+
+struct Mirror:
+    st: registry.State
+    srv: roost.Server
+    base: str                   # http://127.0.0.1:PORT
+    data: str
+    index: str
+
+fn git(dir: str, args: [str]) str:
+    all = ["-C", dir, "-c", "user.name=test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+        "-c", "tag.gpgsign=false", "-c", "init.defaultBranch=main", "-c", "core.autocrlf=false"]
+    all.extend(args)
+    r = os.run("git", all)
+    if r.status != 0:
+        testing.fail(f"git {" ".join(args)}: {r.err}")
+    return r.out.trim()
+
+fn write_files(dir: str, files: {str: str}):
+    for path, data in files:
+        k = path.find("/")
+        if k > 0:
+            parts = path.split("/")
+            os.run("mkdir", ["-p", dir + "/" + "/".join(parts[..len(parts) - 1])])
+        fs.write(dir + "/" + path, data)
+
+fn push(up: Upstream):
+    git(up.work, ["push", "-q", "-f", up.bare, "refs/heads/*:refs/heads/*", "refs/tags/*:refs/tags/*"])
+
+# A repository whose first commit holds `files`, tagged with each of `tags`.
+fn upstream(files: {str: str}, tags: [str]) Upstream:
+    root = fs.temp_dir("regup")
+    work = root + "/work"
+    fs.mkdir(work)
+    git(work, ["init", "-q"])
+    write_files(work, files)
+    git(work, ["add", "-A"])
+    git(work, ["commit", "-q", "-m", "first"])
+    for t in tags:
+        git(work, ["tag", t])
+    bare = root + "/up.git"
+    r = os.run("git", ["init", "-q", "--bare", bare])
+    testing.eq_int(r.status, 0)
+    up = Upstream(work, bare, "file://" + bare)
+    push(up)
+    return up
+
+fn commit_more(up: Upstream, files: {str: str}) str:
+    write_files(up.work, files)
+    git(up.work, ["add", "-A"])
+    git(up.work, ["commit", "-q", "-m", "more"])
+    return git(up.work, ["rev-parse", "HEAD"])
+
+fn config(data: str, index: str) registry.Config:
+    return registry.Config(port=0, data_dir=data, index_dir=index, upstream_timeout_s=60,
+        allow_file_urls=true, allowed_hosts=["github.com"], max_fetches=4,
+        max_repo_bytes=100 * 1024 * 1024, list_ttl_s=0, fail_ttl_s=0, rate_limit=0, git="git")
+
+fn start_with(cfg: registry.Config) Mirror:
+    st = registry.new_state(cfg).unwrap()
+    srv = roost.start(registry.routes(st), 0)
+    return Mirror(st, srv, f"http://127.0.0.1:{srv.port}", cfg.data_dir, cfg.index_dir)
+
+fn start() Mirror:
+    index = fs.temp_dir("regindex")
+    fs.mkdir(index + "/packages")
+    fs.mkdir(index + "/advisories")
+    return start_with(config(fs.temp_dir("regdata"), index))
+
+fn stop(m: Mirror):
+    m.srv.stop()
+
+fn mod_url(m: Mirror, url: str, rest: str) str:
+    return m.base + "/mod/" + registry.percent_encode(url) + "/" + rest
+
+fn get(url: str) roost.Response:
+    return roost.get(url)
+
+fn info_of(res: roost.Response) registry.Info:
+    i = registry.Info("", "", "", "", "")
+    testing.is_true(json.decode(res.body, &i), "info JSON: " + res.body)
+    return i
+
+# The h1 of a directory tree on disk, computed independently of the tar reader.
+fn h1_of_dir(dir: str) str:
+    files: [registry.File] = []
+    for p in fs.walk(dir):
+        files.push(registry.File(p[len(dir) + 1..], fs.read(p)))
+    return registry.h1(files)
+
+# The repository root (where tools/check.tn is), from the working directory up.
+fn repo_root() str:
+    d = os.cwd()
+    while d != "" and d != "/":
+        if fs.exists(d + "/tools/check.tn"):
+            return d
+        k = d.find_from("/", 0)
+        last = 0
+        while k >= 0:
+            last = k
+            k = d.find_from("/", k + 1)
+        d = d[..last]
+    testing.fail("can't find the repository root from " + os.cwd())
+    return ""
+
+struct Run:
+    status: int
+    out: str
+
+# Runs a command with extra environment variables, its stderr merged into its stdout.
+fn run_env(cmd: str, args: [str], env: [str]) Run:
+    p = os.spawn_with(cmd, args, os.ProcOpts("", env, "pipe", "out"))
+    testing.is_true(p.ok(), "started " + cmd)
+    out = p.out_all()
+    return Run(p.wait(), out)
+
+# Deletes an upstream's directories.
+fn remove(up: Upstream):
+    fs.remove_all(up.work[..len(up.work) - len("/work")])
+
+# Stops the mirror and deletes its data and index.
+fn stop_and_clean(m: Mirror):
+    m.srv.stop()
+    fs.remove_all(m.data)
+    fs.remove_all(m.index)

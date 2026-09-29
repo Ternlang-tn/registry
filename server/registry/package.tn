@@ -47,7 +47,7 @@ fn path_problem(p: str) str:
     if p.starts_with("/"):
         return f"an absolute path: {p}"
     if len(p) > MAX_PATH or tar_split(p) < 0:
-        return "a path longer than 255 bytes"
+        return "a path longer than 255 bytes, or with a last part over 100 (tar can't hold it)"
     for i in 0..len(p):
         if _bad_path_byte(p.byte(i)):
             return "a path with a control, non-ASCII, or reserved character (\\ : * ? \" < > |)"

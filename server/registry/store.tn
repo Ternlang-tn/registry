@@ -19,6 +19,7 @@ struct Info:
 struct State:
     cfg: Config
     running: task.Atomic                    # git processes running
+    fetches: task.Atomic                    # packages fetched from upstream since start
     claims: shared[{str: int}]              # "url version" being fetched -> since (ms)
     fails: shared[{str: str}]               # "url version" -> "until_ms\tmessage"
     lists: shared[{str: str}]               # url -> "fetched_ms\nv1\nv2..."
@@ -33,7 +34,7 @@ fn new_state(cfg: Config) Result[State, str]:
     fs.mkdir(cfg.data_dir + "/mod")
     if not fs.stat(cfg.data_dir + "/mod").is_dir:
         return Err(f"can't create {cfg.data_dir}/mod: {fs.error()}")
-    st = State(cfg, task.atomic(0), task.shared({"": 0}), task.shared({"": ""}), task.shared({"": ""}),
+    st = State(cfg, task.atomic(0), task.atomic(0), task.shared({"": 0}), task.shared({"": ""}), task.shared({"": ""}),
         task.shared_map(), task.shared_map(), task.shared(0))
     for line in fs.read(cfg.data_dir + "/sums.log").split("\n"):
         p = line.split(" ")
@@ -148,6 +149,7 @@ fn _claimed(st: State, key: str) bool:
 
 fn _produce(st: State, url: str, version: str) Result[Info, str]:
     got = fetch_package(st, url, version)?
+    st.fetches.add(1)
     hash = h1(got.files)
     key = url + " " + version
     stamp = time.rfc3339(float(time.now_ms() / 1000))

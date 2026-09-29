@@ -1,0 +1,126 @@
+# Hostile input: urls and versions built to reach git's options or the file system, and
+# package text built to run script in the website.
+import fs
+import registry
+import testing
+import testkit
+
+const MARKER = "/tmp/tern-registry-pwned"
+
+fn test_injection_in_urls_is_refused():
+    fs.remove(MARKER)
+    m = testkit.start()
+    bad_urls = [
+        "--upload-pack=touch " + MARKER,
+        "-uhttps://github.com/a/b",
+        "https://github.com/a/b;rm -rf /",
+        "https://github.com/a/b --upload-pack=touch " + MARKER,
+        "https://github.com/../../etc/passwd",
+        "https://github.com/a/../b",
+        "https://github.com/a/b/",
+        "https://github.com/a/b?x=--upload-pack",
+        "https://github.com/a/b#frag",
+        "https://github.com/-a/b",
+        "https://user:pw@github.com/a/b",
+        "https://github.com:22/a/b",
+        "https://127.0.0.1/a/b",
+        "https://169.254.169.254/latest",
+        "https://localhost/a/b",
+        "https://evil.example/a/b",
+        "https://GitHub.com/a/b",
+        "http://github.com/a/b",
+        "ext::sh -c touch% " + MARKER,
+        "ssh://git@github.com/a/b",
+        "git@github.com:a/b",
+        "file:///etc/-x",
+        "https://github.com/a/b\nx",
+        "https://github.com/a/%2e%2e",
+        "",
+    ]
+    for u in bad_urls:
+        for tail in ["@v/list", "@latest", "@v/v1.0.0.info", "@v/v1.0.0.tar"]:
+            res = testkit.get(testkit.mod_url(m, u, tail))
+            testing.eq_int(res.status, 404)
+            testing.includes(res.body, "\"error\"")
+        testing.eq_int(testkit.get(m.base + "/sum/" + registry.percent_encode(u) + "/v1.0.0").status, 404)
+    # unencoded urls, broken escapes, and paths that try to climb out
+    for raw in ["/mod/https://github.com/a/b/@v/list", "/mod/https%3A%2F%2Fgithub.com%2Fa%2Fb%zz/@v/list",
+            "/mod/..%2F..%2Fetc%2Fpasswd/@v/list", "/mod/%00/@v/list", "/mod/", "/mod/x", "/sum/x", "/nope"]:
+        testing.eq_int(testkit.get(m.base + raw).status, 404)
+    testing.is_false(fs.exists(MARKER), "no command ran")
+    testing.eq_str(fs.read(m.data + "/sums.log"), "")
+    testkit.stop(m)
+
+fn test_injection_in_versions_is_refused():
+    fs.remove(MARKER)
+    up = testkit.upstream({"foo.tn": "# foo\n"}, ["v1.0.0"])
+    m = testkit.start()
+    for v in ["--upload-pack=touch " + MARKER, "-v1.0.0", "v1.0.0;rm -rf ~", "v1.0.0 --foo", "../../../etc/passwd",
+            "v1.0.0/../../x", "..", "HEAD", "main", "refs/heads/main", "v1.0.0+build", "v01.0.0", "v1.0",
+            "1.0.0", "v1.0.0-", "v1.0.0-a..b", "ABCDEF" + "0" * 34, "0" * 39, "v1.0.0\n", "%2e%2e"]:
+        enc = registry.percent_encode(v)
+        for ext in [".info", ".tar"]:
+            testing.eq_int(testkit.get(testkit.mod_url(m, up.url, "@v/" + enc + ext)).status, 404)
+        testing.eq_int(testkit.get(m.base + "/sum/" + registry.percent_encode(up.url) + "/" + enc).status, 404)
+        testing.is_false(registry.valid_version(v), "refused: " + v)
+    testing.is_false(fs.exists(MARKER), "no command ran")
+    testing.eq_str(fs.read(m.data + "/sums.log"), "")
+    testkit.stop(m)
+
+fn test_url_rules():
+    hosts = ["github.com"]
+    testing.eq_str(registry.url_problem("https://github.com/someone/tern-csv", hosts, false), "")
+    testing.eq_str(registry.url_problem("https://github.com/someone/tern-csv.git", hosts, false), "")
+    testing.includes(registry.url_problem("file:///tmp/x", hosts, false), "https")
+    testing.eq_str(registry.url_problem("file:///tmp/x", hosts, true), "")
+    testing.includes(registry.url_problem("https://gitlab.com/a/b", hosts, false), "not one this registry serves")
+    testing.eq_str(registry.url_problem("https://gitlab.com/a/b", ["*"], false), "")
+    testing.is_false(registry.valid_url("https://10.0.0.1/a/b", ["*"], false), "no IP literals")
+    testing.is_false(registry.valid_url("https://metadata/a/b", ["*"], false), "no single-label hosts")
+
+fn test_versions_sort_by_semver():
+    got = registry.sort_versions(["v1.10.0", "v1.2.0", "v1.2.0-rc.1", "v1.2.0-beta.11", "v1.2.0-beta.2",
+        "v1.2.0-alpha", "v0.1.0", "junk", "v1.2.0", "v2.0.0-rc.1"])
+    testing.eq_strs(got, ["v0.1.0", "v1.2.0-alpha", "v1.2.0-beta.2", "v1.2.0-beta.11", "v1.2.0-rc.1",
+        "v1.2.0", "v1.10.0", "v2.0.0-rc.1"])
+    testing.eq_str(registry.newest_release(got), "v1.10.0")
+
+fn test_caps():
+    files = [
+        registry.File("a.tn", "import roost\nfrom json import encode\n  import os\n# import fs\nextern \"x.h\":\n"),
+        registry.File("b.tn", "import pg\r\nimport mylib\nimport web\nimport db\n"),
+        registry.File("a_test.tn", "import os\nimport fs\nimport other\n"),
+        registry.File("notes.txt", "import os\n"),
+    ]
+    testing.eq_str(registry.caps(files), "c,db,dep:mylib,net")
+    testing.eq_str(registry.caps([registry.File("a.tn", "fn f():\n    externals = 1\n")]), "")
+
+fn test_package_page_escapes_package_text():
+    evil = "<script>alert(1)</script>"
+    up = testkit.upstream({"evil.tn": "# evil: " + evil + "\n#   f() <img src=x onerror=alert(2)>\nimport os\n"}, ["v1.0.0", "v0.1.0"])
+    m = testkit.start()
+    fs.write(m.index + "/packages/evil.txt", f"url: {up.url}\ndescription: {evil} & \"quotes\"\nkeywords: x\n")
+    fs.write(m.index + "/advisories/TERN-2026-0001.txt", "package: evil\nversions: < v1.0.0\nfixed: v1.0.0\nsummary: " + evil + "\n")
+    page = testkit.get(m.base + "/p/evil")
+    testing.eq_int(page.status, 200)
+    testing.is_false(page.body.contains("<script>alert"), "script escaped")
+    testing.is_false(page.body.contains("<img src=x"), "img escaped")
+    testing.includes(page.body, "&lt;script&gt;alert(1)&lt;/script&gt;")
+    testing.includes(page.body, "&lt;img src=x onerror=alert(2)&gt;")
+    testing.includes(page.body, "&amp; &quot;quotes&quot;")
+    testing.includes(page.body, "TERN-2026-0001")
+    testing.includes(page.body, "<code>v0.1.0</code> <strong>(TERN-2026-0001)</strong>")
+    testing.includes(page.body, "os")
+    testing.includes(page.content_type, "text/html")
+    testing.includes(page.headers, "Content-Security-Policy: default-src 'none'")
+    home = testkit.get(m.base + "/")
+    testing.is_false(home.body.contains("<script>alert"), "home escaped")
+    testing.includes(home.body, "<a href=\"/p/evil\">evil</a>")
+    testing.includes(home.body, "os")                 # caps of the latest fetched version
+    testing.eq_int(testkit.get(m.base + "/p/nope").status, 404)
+    testing.eq_int(testkit.get(m.base + "/p/..%2F..%2Fetc%2Fpasswd").status, 404)
+    testing.eq_int(testkit.get(m.base + "/p/%3Cscript%3E").status, 404)
+    adv = testkit.get(m.base + "/advisories")
+    testing.eq_str(adv.body, "id: TERN-2026-0001\npackage: evil\nversions: < v1.0.0\nfixed: v1.0.0\nsummary: " + evil + "\n\n")
+    testing.includes(adv.content_type, "text/plain")
+    testkit.stop(m)

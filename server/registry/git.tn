@@ -42,7 +42,7 @@ fn _acquire(st: State) bool:
 
 # Runs git with args (every value checked by the caller: nothing starts with "-" except the
 # options written here). Returns its stdout. `watch`: a directory that must stay under the
-# size limit while git runs. `work`: a scratch directory for its output.
+# size limit while git runs (its output included). `work`: a scratch directory for its output.
 fn run_git(st: State, args: [str], input: str, watch: str, work: str) Result[str, str]:
     if not _acquire(st):
         return Err("busy: too many upstream fetches, try again")
@@ -83,7 +83,7 @@ fn run_git(st: State, args: [str], input: str, watch: str, work: str) Result[str
 # peeled).
 fn ls_remote(st: State, url: str) Result[{str: str}, str]:
     work = fs.temp_dir("reg-ls")
-    r = run_git(st, ["ls-remote", "--tags", "--", url], "", "", work)
+    r = run_git(st, ["ls-remote", "--tags", "--", url], "", work, work)
     fs.remove_all(work)
     text = r?
     tags: {str: str} = {}
@@ -162,11 +162,11 @@ fn _fetch_in(st: State, url: str, version: str, work: str) Result[Fetched, str]:
     gd = "--git-dir=" + repo
     want = ""
     if is_commit(version):
-        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, version], "", repo, work)?
+        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, version], "", work, work)?
         want = version
     else:
         ref = "refs/tags/" + version
-        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, "+" + ref + ":" + ref], "", repo, work)?
+        run_git(st, [gd, "fetch", "--quiet", "--depth", "1", "--no-tags", "--", url, "+" + ref + ":" + ref], "", work, work)?
         want = ref
     commit = run_git(st, [gd, "rev-parse", "--verify", "--quiet", "--end-of-options", want + "^{commit}"], "", "", work)?.trim()
     if not is_commit(commit) or (is_commit(version) and commit != version):

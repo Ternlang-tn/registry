@@ -1,0 +1,429 @@
+# check.tn: validates the package index, for CI on every pull request.
+#
+#   tern run tools/check.tn -- [--index DIR] [--base REV] [--fetch] [--server PATH]
+#
+#   --index DIR    the index checkout to check (default: .): DIR/packages, DIR/advisories
+#   --base REV     the commit the change is based on (a git revision in DIR): only new names
+#                  get the look-alike checks, and changed urls and removed entries are flagged
+#   --fetch        for new or changed entries, fetch the newest vX.Y.Z tag through the mirror's
+#                  own hardened code (`server/main.tn inspect`), check the package rules, require
+#                  NAME.tn with a header comment, and print its h1 hash and capabilities
+#   --server PATH  the mirror's main.tn for --fetch (default: server/main.tn)
+#
+# Exit status: 0 fine, 1 errors, 2 no errors but a maintainer must review (a url changed or an
+# entry was removed). It never runs package code: no builds, no tests.
+import fs
+import os
+
+const MAX_DESCRIPTION = 120
+const MAX_KEYWORDS = 100
+const DEFAULT_HOSTS = "github.com,gitlab.com,codeberg.org,bitbucket.org,git.sr.ht"
+
+struct Entry:
+    name: str
+    url: str
+    description: str
+    keywords: str
+
+struct Report:
+    errors: int
+    reviews: int
+
+fn error(r: mut Report, where: str, msg: str):
+    print(f"error: {where}: {msg}")
+    r.errors += 1
+
+fn review(r: mut Report, where: str, msg: str):
+    print(f"review: {where}: {msg}")
+    r.reviews += 1
+
+# ---------------------------------------------------------------- names
+
+fn lower(c: int) bool:
+    return c >= 97 and c <= 122
+
+fn digit(c: int) bool:
+    return c >= 48 and c <= 57
+
+# ^[a-z][a-z0-9_]{1,39}$
+fn valid_name(n: str) bool:
+    if len(n) < 2 or len(n) > 40 or not lower(n.byte(0)):
+        return false
+    for i in 0..len(n):
+        c = n.byte(i)
+        if not (lower(c) or digit(c) or c == 95):
+            return false
+    return true
+
+fn tern_root() str:
+    root = os.env("TERN_ROOT", "")
+    if root != "":
+        return root
+    r = os.run(os.env("TERN", "tern"), ["version"])
+    for line in r.out.split("\n"):
+        if line.starts_with("root:"):
+            return line[5..].trim()
+    return ""
+
+# The standard-library modules and first-party packages: the Tern checkout's library/ when it
+# can be found, plus a built-in list (so a missing checkout can't make the check weaker).
+fn builtin_names() [str]:
+    names = ["crypto", "fmt", "fs", "html", "http", "json", "log", "math", "net", "os", "random",
+        "re", "task", "testing", "time", "tls", "auth", "grpc", "migrate", "openapi", "pg",
+        "queue", "redis", "roost", "sentry", "sqlgen", "sqlite", "web", "db", "prelude", "std",
+        "tern", "main"]
+    lib = tern_root() + "/library"
+    for f in fs.list(lib + "/std"):
+        if f.ends_with(".tn") and not (f[..len(f) - 3] in names):
+            names.push(f[..len(f) - 3])
+    for d in fs.list(lib):
+        if fs.exists(f"{lib}/{d}/{d}.tn") and not (d in names):
+            names.push(d)
+    return names
+
+# Optimal-string-alignment distance (insertions, deletions, substitutions, and swaps of two
+# neighbours all cost 1).
+fn distance(a: str, b: str) int:
+    n = len(a)
+    m = len(b)
+    prev2 = [0] * (m + 1)
+    prev = [0] * (m + 1)
+    for j in 0..m + 1:
+        prev[j] = j
+    for i in 1..n + 1:
+        cur = [0] * (m + 1)
+        cur[0] = i
+        for j in 1..m + 1:
+            cost = 0 if a.byte(i - 1) == b.byte(j - 1) else 1
+            v = min(prev[j] + 1, min(cur[j - 1] + 1, prev[j - 1] + cost))
+            if i > 1 and j > 1 and a.byte(i - 1) == b.byte(j - 2) and a.byte(i - 2) == b.byte(j - 1):
+                v = min(v, prev2[j - 2] + 1)
+            cur[j] = v
+        prev2 = prev
+        prev = cur
+    return prev[m]
+
+# Why `name` looks too much like `other` ("" if it doesn't).
+fn lookalike(name: str, other: str) str:
+    if name == other:
+        return "the same name"
+    if name.replace("_", "") == other.replace("_", ""):
+        return "the same name without `_`"
+    if distance(name, other) <= 1:
+        return "one edit away"
+    return ""
+
+# ---------------------------------------------------------------- urls
+
+fn host_label(s: str) bool:
+    if len(s) == 0 or len(s) > 63 or s.byte(0) == 45 or s.byte(len(s) - 1) == 45:
+        return false
+    for i in 0..len(s):
+        c = s.byte(i)
+        if not (lower(c) or digit(c) or c == 45):
+            return false
+    return true
+
+fn path_segment(s: str) bool:
+    if len(s) == 0 or len(s) > 100:
+        return false
+    for i in 0..len(s):
+        c = s.byte(i)
+        ok = lower(c) or digit(c) or (c >= 65 and c <= 90) or c == 95 or (i > 0 and (c == 45 or c == 46))
+        if not ok:
+            return false
+    return true
+
+# Why `url` isn't an acceptable index url ("" if it is): https://HOST/PATH with a plain,
+# lowercase host on the allowed list and /-separated segments of [A-Za-z0-9._-].
+fn url_problem(url: str) str:
+    if len(url) > 256:
+        return "the url is longer than 256 bytes"
+    if url.starts_with("file:///") and os.env("ALLOW_FILE_URLS", "") == "1":
+        for seg in url[len("file:///")..].split("/"):
+            if not path_segment(seg):
+                return "bad file url"
+        return ""
+    if not url.starts_with("https://"):
+        return "the url must start with https://"
+    rest = url[len("https://")..]
+    k = rest.find("/")
+    if k <= 0:
+        return "the url needs a host and a path"
+    host = rest[..k]
+    labels = host.split(".")
+    if len(labels) < 2:
+        return "the host must be a DNS name"
+    for l in labels:
+        if not host_label(l):
+            return "the host must be a plain lowercase DNS name (no port, user, or IP address)"
+    allowed = os.env("ALLOWED_HOSTS", DEFAULT_HOSTS).split(",").map(fn(h) h.trim())
+    if not ("*" in allowed) and not (host in allowed):
+        return f"{host} is not a host the mirror serves ({", ".join(allowed)})"
+    segs = rest[k + 1..].split("/")
+    if len(segs) < 2 or len(segs) > 8:
+        return "the path must be like /owner/repo"
+    for s in segs:
+        if not path_segment(s):
+            return "the path must be /-separated segments of letters, digits, `.`, `_`, `-` (no `..`, query, fragment, or trailing /)"
+    return ""
+
+# ---------------------------------------------------------------- entries
+
+fn printable(s: str) bool:
+    for i in 0..len(s):
+        c = s.byte(i)
+        if c < 32 or c == 127:
+            return false
+    return true
+
+# Parses an entry, reporting every problem with it.
+fn parse_entry(name: str, text: str, where: str, r: mut Report) Entry:
+    e = Entry(name, "", "", "")
+    seen: {str: bool} = {}
+    for raw in text.split("\n"):
+        line = raw.strip_suffix("\r")
+        if line.trim() == "":
+            continue
+        k = line.find(":")
+        if k <= 0:
+            error(&r, where, f"not a `key: value` line: {line[..60]}")
+            continue
+        key = line[..k]
+        value = line[k + 1..].trim()
+        if key in seen:
+            error(&r, where, f"`{key}:` appears twice")
+        seen[key] = true
+        if not printable(value):
+            error(&r, where, f"`{key}:` has control characters")
+        if key == "url":
+            e.url = value
+        elif key == "description":
+            e.description = value
+        elif key == "keywords":
+            e.keywords = value
+        else:
+            error(&r, where, f"unknown key `{key}` (only url, description, keywords)")
+    return e
+
+fn check_entry(e: Entry, where: str, r: mut Report):
+    if not valid_name(e.name):
+        error(&r, where, "the name must match ^[a-z][a-z0-9_]{1,39}$")
+    why = url_problem(e.url)
+    if e.url == "":
+        error(&r, where, "`url:` is missing")
+    elif why != "":
+        error(&r, where, why)
+    if e.description == "":
+        error(&r, where, "`description:` is missing")
+    elif len(e.description) > MAX_DESCRIPTION:
+        error(&r, where, f"the description is longer than {MAX_DESCRIPTION} bytes")
+    if len(e.keywords) > MAX_KEYWORDS:
+        error(&r, where, f"the keywords are longer than {MAX_KEYWORDS} bytes")
+    for w in e.keywords.split(" "):
+        if w != "" and not valid_name(w) and not (len(w) == 1 and lower(w.byte(0))):
+            error(&r, where, f"keyword `{w}` must be lowercase letters, digits, `_`")
+
+fn read_index(dir: str, r: mut Report) {str: Entry}:
+    out: {str: Entry} = {}
+    for f in fs.list(dir + "/packages").sorted():
+        where = "packages/" + f
+        if f == ".keep":
+            continue
+        if not f.ends_with(".txt"):
+            error(&r, where, "only NAME.txt files belong in packages/")
+            continue
+        if fs.stat(dir + "/" + where).is_dir:
+            error(&r, where, "is a directory")
+            continue
+        name = f[..len(f) - 4]
+        out[name] = parse_entry(name, fs.read(dir + "/" + where), where, &r)
+    return out
+
+# A git revision given on the command line: no option lookalikes, no odd characters.
+fn safe_rev(rev: str) bool:
+    if rev == "" or rev.starts_with("-") or len(rev) > 200:
+        return false
+    for i in 0..len(rev):
+        c = rev.byte(i)
+        ok = lower(c) or digit(c) or (c >= 65 and c <= 90) or c == 95 or c == 45 or c == 46 or c == 47 or c == 126 or c == 94
+        if not ok:
+            return false
+    return true
+
+fn read_base(dir: str, base: str) Result[{str: Entry}, str]:
+    out: {str: Entry} = {}
+    ls = os.run("git", ["-C", dir, "ls-tree", "--name-only", "--end-of-options", base, "--", "packages/"])
+    if ls.status != 0:
+        return Err(f"can't read the base revision {base}: {ls.err.trim()}")
+    ignore = Report(0, 0)
+    for path in ls.out.split("\n"):
+        if not path.starts_with("packages/") or not path.ends_with(".txt"):
+            continue
+        name = path[len("packages/")..len(path) - 4]
+        if not valid_name(name):
+            continue
+        show = os.run("git", ["-C", dir, "show", "--end-of-options", base + ":" + path])
+        if show.status != 0:
+            return Err(f"can't read {path} at {base}")
+        out[name] = parse_entry(name, show.out, path, &ignore)
+    return Ok(out)
+
+# ---------------------------------------------------------------- advisories
+
+fn valid_version(v: str) bool:
+    if not v.starts_with("v"):
+        return false
+    body = v[1..]
+    dash = body.find("-")
+    if dash >= 0:
+        body = body[..dash]
+    parts = body.split(".")
+    if len(parts) != 3:
+        return false
+    for p in parts:
+        if p == "" or len(p) > 9 or p.to_int(-1) < 0 or (len(p) > 1 and p.starts_with("0")):
+            return false
+    return len(v) <= 64
+
+fn check_advisories(dir: str, index: {str: Entry}, r: mut Report):
+    for f in fs.list(dir + "/advisories").sorted():
+        where = "advisories/" + f
+        if f == "README.md" or f == ".keep":
+            continue
+        id = f.strip_suffix(".txt")
+        ok_id = f.ends_with(".txt") and len(id) >= 3 and len(id) <= 40
+        for i in 0..len(id):
+            c = id.byte(i)
+            if not ((c >= 65 and c <= 90) or digit(c) or (c == 45 and i > 0)):
+                ok_id = false
+        if not ok_id:
+            error(&r, where, "advisories are ID.txt with ID like TERN-2026-0001")
+            continue
+        vals: {str: str} = {}
+        for raw in fs.read(dir + "/" + where).split("\n"):
+            line = raw.strip_suffix("\r")
+            k = line.find(":")
+            if line.trim() == "":
+                continue
+            if k <= 0:
+                error(&r, where, "not a `key: value` line")
+                continue
+            key = line[..k]
+            if not (key in ["package", "versions", "fixed", "summary"]):
+                error(&r, where, f"unknown key `{key}`")
+            vals[key] = line[k + 1..].trim()
+        pkg = vals.get("package", "")
+        if not (pkg in index):
+            error(&r, where, f"`package: {pkg}` is not in the index")
+        vs = vals.get("versions", "")
+        if vs.starts_with("<"):
+            if not valid_version(vs[1..].trim()):
+                error(&r, where, "`versions: < vX.Y.Z` needs a version")
+        elif vs == "":
+            error(&r, where, "`versions:` is missing")
+        else:
+            for v in vs.split(","):
+                if not valid_version(v.trim()) and not (v.trim().to_int(-1) == -1 and len(v.trim()) == 40):
+                    error(&r, where, f"bad version `{v.trim()}` in `versions:`")
+        fixed = vals.get("fixed", "")
+        if fixed != "none" and not valid_version(fixed):
+            error(&r, where, "`fixed:` must be a version or `none`")
+        s = vals.get("summary", "")
+        if s == "" or len(s) > 300 or not printable(s):
+            error(&r, where, "`summary:` must be one line of at most 300 bytes")
+
+# ---------------------------------------------------------------- --fetch
+
+fn fetch_check(e: Entry, server: str, r: mut Report):
+    where = "packages/" + e.name + ".txt"
+    print(f"fetching {e.name} from {e.url} (newest vX.Y.Z tag)...")
+    out = os.run(os.env("TERN", "tern"), ["run", server, "--", "inspect", e.url, "latest", e.name])
+    for line in out.out.split("\n"):
+        if line != "":
+            print("  " + line)
+    if out.status != 0:
+        msg = out.err.trim()
+        k = msg.find("error: ")
+        error(&r, where, "fetch: " + (msg[k + 7..] if k >= 0 else msg))
+
+# ---------------------------------------------------------------- main
+
+fn main() Result[int, str]:
+    args = os.args()[1..]
+    dir = "."
+    base = ""
+    fetch = false
+    server = "server/main.tn"
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--fetch":
+            fetch = true
+        elif (a == "--index" or a == "--base" or a == "--server") and i + 1 < len(args):
+            i += 1
+            if a == "--index":
+                dir = args[i]
+            elif a == "--base":
+                base = args[i]
+            else:
+                server = args[i]
+        else:
+            return Err(f"unknown argument `{a}`; usage: check.tn [--index DIR] [--base REV] [--fetch] [--server PATH]")
+        i += 1
+    if not fs.stat(dir + "/packages").is_dir:
+        return Err(f"{dir}/packages is not a directory")
+    r = Report(0, 0)
+    index = read_index(dir, &r)
+    old: {str: Entry} = {}
+    if base != "":
+        if not safe_rev(base):
+            return Err(f"bad base revision `{base}`")
+        old = read_base(dir, base)?
+    builtins = builtin_names()
+
+    changed: [str] = []                     # new entries and entries whose url changed
+    urls: {str: str} = {}
+    for name, e in index:
+        where = f"packages/{name}.txt"
+        check_entry(e, where, &r)
+        if e.url in urls:
+            error(&r, where, f"the same url as `{urls[e.url]}`")
+        urls[e.url] = name
+        if name in builtins:
+            error(&r, where, f"`{name}` is a standard-library module or first-party package")
+            continue
+        is_new = base == "" or not (name in old)
+        if is_new:
+            changed.push(name)
+            for other in builtins:
+                why = lookalike(name, other)
+                if why != "":
+                    error(&r, where, f"`{name}` is too close to the built-in module `{other}` ({why})")
+            for other in index.keys():
+                if other != name:
+                    why = lookalike(name, other)
+                    if why != "":
+                        error(&r, where, f"`{name}` is too close to the package `{other}` ({why})")
+            for other in old.keys():
+                if not (other in index):
+                    why = lookalike(name, other)
+                    if why != "":
+                        error(&r, where, f"`{name}` is too close to the removed package `{other}` ({why})")
+        elif old[name].url != e.url:
+            changed.push(name)
+            review(&r, where, f"the url changed from {old[name].url} to {e.url}: a maintainer must confirm the owner moved the repository (name hijacking)")
+    for name in old.keys():
+        if not (name in index):
+            review(&r, f"packages/{name}.txt", "the entry is removed: a maintainer must confirm (a freed name can be taken over)")
+    check_advisories(dir, index, &r)
+    if fetch:
+        for name in changed:
+            if valid_name(name) and url_problem(index[name].url) == "":
+                fetch_check(index[name], server, &r)
+    print(f"checked {len(index)} entries: {r.errors} error(s), {r.reviews} for review")
+    if r.errors > 0:
+        return Ok(1)
+    if r.reviews > 0:
+        return Ok(2)
+    return Ok(0)
