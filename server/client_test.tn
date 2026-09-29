@@ -1,0 +1,71 @@
+# The `tern` client against this mirror: `tern get` through the mirror locks exactly what it
+# locks straight from git (same commit, h1, caps), even for a repository whose .gitattributes
+# asks git to rewrite line endings; and a mirror whose cached archive was tampered with is
+# refused. Needs `tern` on PATH (the version with the hashed tern.lock).
+import fs
+import os
+import registry
+import testing
+import testkit
+
+fn files() {str: str}:
+    return {"slugs.tn": "# slugs: URL slugs.\n#   slugs.slug(s str) str\nimport fs\n\nfn slug(s: str) str:\n    return s.lower()\n",
+            "sub/extra.tn": "fn helper() int:\n    return 1\n",
+            "data.txt": "line1\r\nline2\r\n",
+            ".gitattributes": "* text=auto eol=crlf\n"}
+
+struct Got:
+    status: int
+    out: str
+    lock: str
+
+# `tern get slugs URL@v0.1.0` in a fresh project directory; proxy "off" means git directly.
+fn tern_get(url: str, proxy: str) Got:
+    dir = fs.temp_dir("regapp")
+    p = os.spawn_with("tern", ["get", "slugs", url + "@v0.1.0"],
+                      os.ProcOpts(dir, ["TERN_PROXY=" + proxy, "TERN_MIRROR_FILE_URLS=1"], "pipe", "out"))
+    testing.is_true(p.ok(), "started tern")
+    out = p.out_all()
+    g = Got(p.wait(), out, fs.read(dir + "/tern.lock"))
+    fs.remove_all(dir)
+    return g
+
+fn test_tern_get_matches_git():
+    up = testkit.upstream(files(), ["v0.1.0"])
+    m = testkit.start()
+    direct = tern_get(up.url, "off")
+    mirrored = tern_get(up.url, m.base)
+    testing.eq_int(direct.status, 0)
+    testing.eq_int(mirrored.status, 0)
+    testing.includes(direct.lock, " h1:")
+    testing.includes(direct.lock, " caps=fs")
+    testing.eq_str(mirrored.lock, direct.lock)
+    testing.includes(fs.read(m.data + "/sums.log"), direct.lock.split(" ")[4])   # the mirror's record agrees
+    testkit.stop_and_clean(m)
+    testkit.remove(up)
+
+fn test_tern_refuses_a_tampered_mirror():
+    up = testkit.upstream(files(), ["v0.1.0"])
+    m = testkit.start()
+    testing.eq_int(tern_get(up.url, m.base).status, 0)          # cached now
+    tars: [str] = []
+    for f in fs.walk(m.data + "/mod"):
+        if f.ends_with(".tar"):
+            tars.push(f)
+    testing.eq_int(len(tars), 1)
+    x = fs.temp_dir("regx")
+    testing.eq_int(os.run("tar", ["-xf", tars[0], "-C", x]).status, 0)
+    fs.append(x + "/slugs.tn", "# injected\n")
+    names: [str] = []
+    for f in fs.walk(x):
+        names.push(f[len(x) + 1..])
+    args = ["-cf", tars[0], "-C", x]
+    for n in names.sorted():
+        args.push(n)
+    testing.eq_int(os.run("tar", args).status, 0)
+    g = tern_get(up.url, m.base)
+    testing.is_true(g.status != 0, "a tampered archive is refused")
+    testing.includes(g.out, "refusing")
+    fs.remove_all(x)
+    testkit.stop_and_clean(m)
+    testkit.remove(up)
