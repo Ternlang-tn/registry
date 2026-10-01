@@ -4,6 +4,7 @@ import fs
 import json
 import os
 import registry
+import http
 import roost
 import testing
 
@@ -86,7 +87,7 @@ fn mod_url(m: Mirror, url: str, rest: str) str:
     return m.base + "/mod/" + registry.percent_encode(url) + "/" + rest
 
 fn get(url: str) roost.Response:
-    return roost.get(url)
+    return http.get(url)
 
 fn info_of(res: roost.Response) registry.Info:
     i = registry.Info("", "", "", "", "")
