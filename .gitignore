@@ -1,3 +1,4 @@
 registry-server
 /data/
 *.tmp
+deps/
