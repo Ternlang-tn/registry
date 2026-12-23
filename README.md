@@ -162,3 +162,7 @@ server/*_test.tn     tests; server/testkit/ their helpers
 .github/workflows/   CI for pull requests
 Dockerfile           a deployment sketch
 ```
+
+## License
+
+MIT or Apache-2.0
