@@ -71,7 +71,7 @@ These must be computed identically by the mirror and by `tern`:
   `hex(sha256(bytes)) + "  " + path + "\n"`; hash = `"h1:" + hex(sha256(summary))`, lowercase.
   The bytes are the git blobs (no end-of-line or other `.gitattributes` conversion).
 - **Capabilities**: from every non-test `.tn` file (at any depth; `*_test.tn` excluded), the
-  sorted, comma-joined set of `net` (imports roost, web, http, net, tls, grpc, pg, redis, queue,
+  sorted, comma-joined set of `net` (imports roost, web, http, net, tls, grpc, pg, redis, queue, ternq,
   or sentry), `fs`, `os`, `db` (sqlite or db), `c` (an `extern` block), and `dep:NAME` for any
   other import that isn't a standard or first-party module. Only lines that start with
   `import X`, `from X import`, or `extern` count.

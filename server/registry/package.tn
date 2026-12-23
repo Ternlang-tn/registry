@@ -17,7 +17,7 @@ fn std_modules() [str]:
 
 fn first_party() [str]:
     return ["auth", "grpc", "migrate", "openapi", "pg", "queue", "redis", "roost", "sentry",
-        "sqlgen", "sqlite", "web", "db"]
+        "sqlgen", "sqlite", "ternq", "web", "db"]
 
 fn is_builtin_module(name: str) bool:
     return name in std_modules() or name in first_party()
@@ -141,7 +141,7 @@ fn _scan(text: str, imports: mut [str]) bool:
 # comma-joined set of net, fs, os, db, c, and dep:NAME.
 fn caps(files: [File]) str:
     set: {str: bool} = {}
-    net = ["roost", "web", "http", "net", "tls", "grpc", "pg", "redis", "queue", "sentry"]
+    net = ["roost", "web", "http", "net", "tls", "grpc", "pg", "redis", "queue", "sentry", "ternq"]
     for f in files:
         if not f.path.ends_with(".tn") or is_test_file(f.path):
             continue

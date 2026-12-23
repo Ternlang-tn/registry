@@ -70,7 +70,7 @@ fn tern_root() str:
 fn builtin_names() [str]:
     names = ["crypto", "fmt", "fs", "html", "http", "json", "log", "math", "net", "os", "random",
         "re", "task", "testing", "time", "tls", "auth", "grpc", "migrate", "openapi", "pg",
-        "queue", "redis", "roost", "sentry", "sqlgen", "sqlite", "web", "db", "prelude", "std",
+        "queue", "redis", "roost", "sentry", "sqlgen", "sqlite", "ternq", "web", "db", "prelude", "std",
         "tern", "main"]
     lib = tern_root() + "/library"
     for f in fs.list(lib + "/std"):
