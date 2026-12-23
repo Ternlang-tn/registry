@@ -42,7 +42,7 @@ fn push(up: Upstream):
 
 # A repository whose first commit holds `files`, tagged with each of `tags`.
 fn upstream(files: {str: str}, tags: [str]) Upstream:
-    root = fs.temp_dir("regup")
+    root = fs.temp_dir("regup").replace("//", "/")     # (macOS: $TMPDIR ends in /; the url rules refuse an empty segment)
     work = root + "/work"
     fs.mkdir(work)
     git(work, ["init", "-q"])
