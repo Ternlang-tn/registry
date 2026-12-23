@@ -47,11 +47,9 @@ jobs:
         run: git -C pr fetch --no-tags --quiet origin "$BASE_SHA"
 
       - name: Install tern
-        # TODO(placeholder): replace TERN_REPO_URL with the Tern repository's real URL and
-        # pin TERN_REF to a release tag or commit.
         env:
-          TERN_REPO_URL: https://TODO-TERN-REPO-URL.invalid/tern.git
-          TERN_REF: main
+          TERN_REPO_URL: https://github.com/Ternlang-tn/tern.git
+          TERN_REF: v0.0.7
         run: |
           git clone --quiet --depth 1 --branch "$TERN_REF" -- "$TERN_REPO_URL" "$RUNNER_TEMP/tern"
           (cd "$RUNNER_TEMP/tern" && ./install.sh)
